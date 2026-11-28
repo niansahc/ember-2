@@ -32,9 +32,11 @@ A quoted literal name (`'.env'`) or a quoted glob with literal text after
 the dot (`'.e*'`) is still denied. PowerShell expands wildcards in quoted
 cmdlet arguments, so quoting changes nothing there.
 
-Quoting is read by the scanner shared with secret_dump_guard.py
-(hook_utils.shell_spans): a backslash before a quote is an escape, so in
-`cat \\' .* \\'` the glob is unquoted and expanded by the shell.
+Quoting is read by this guard's own text scanner (hook_utils.shell_spans,
+shell_step and drop_inert_heredocs), not by the parser secret_dump_guard.py
+uses (hook_utils.parse_shell): a change to one does not reach the other. A
+backslash before a quote is an escape, so in `cat \\' .* \\'` the glob is
+unquoted and expanded by the shell.
 
 Heredocs. The body of a heredoc behind a quoted delimiter is dropped only
 when its receiver merely stores or displays it (`cat` not piped and not

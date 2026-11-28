@@ -304,6 +304,50 @@ def test_hook_process_checks_a_heredoc_flood_in_time(guard, name, hermetic_hook_
     assert elapsed < 3.0, f"took {elapsed:.2f} s"
 
 
+# Brace and backslash floods: a long word whose braces expand to the per-word
+# cap, typed or printed by a substitution, with a backslash elsewhere so the
+# command is read both ways. Under MAX_COMMAND_CHARS these took 2.5-3.7 s
+# when brace expansion rescanned every character of the word on each step.
+_PAD = "x" * 16300
+_BRACE_FLOODS = {
+    "typed": "cat a\\b " + _PAD + "{a,b}" * 8,
+    "printed-only": "echo a\\b " + _PAD + "{a,b}" * 8,
+    "substitution": "echo $(echo " + _PAD + "{a,b}" * 8 + ")",
+    "substitution-two-readings": "echo a\\b $(echo " + _PAD + "{a,b}" * 8 + ")",
+    "live-braces": "echo a\\b " + "{" * MAX_LIVE_BRACES + "a" * 16000,
+    "many-words": "cat a\\b " + " ".join(["w" * 500 + "{a,b}" * 8] * 30),
+}
+
+
+@pytest.mark.parametrize("guard", SHELL_GUARDS)
+@pytest.mark.parametrize("name", sorted(_BRACE_FLOODS))
+def test_hook_process_checks_a_brace_flood_in_time(guard, name, in_repo_vault_project):
+    """A vault directory exists, so the expanded words are also resolved
+    against it (the costly half). A deny past the brace caps is a finished
+    check; only the error deny is a failure."""
+    command = _BRACE_FLOODS[name]
+    assert len(command) <= MAX_COMMAND_CHARS
+    payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
+    start = time.perf_counter()
+    result = run_hook(guard, payload, cwd=in_repo_vault_project)
+    elapsed = time.perf_counter() - start
+    assert result.returncode == 0 and "could not complete" not in result.stdout
+    assert elapsed < 3.0, f"took {elapsed:.2f} s"
+
+
+def test_a_brace_flood_is_expanded_to_its_last_word_within_the_bound(in_repo_vault_project):
+    """Control for the test above: the timed flood really expands. Its last
+    alternative names the vault, and the read is denied by name, in time."""
+    command = "cat a\\b " + _PAD + "{a,b}" * 7 + "{a,/private_vault}/x"
+    assert len(command) <= MAX_COMMAND_CHARS
+    payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
+    start = time.perf_counter()
+    out = hook_output(run_hook("secret_dump_guard.py", payload, cwd=in_repo_vault_project))
+    elapsed = time.perf_counter() - start
+    assert out is not None and "'cat' against a vault path" in out["permissionDecisionReason"]
+    assert elapsed < 3.0, f"took {elapsed:.2f} s"
+
+
 _ENV_NAME = "." + "env"
 
 

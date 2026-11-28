@@ -1138,3 +1138,174 @@ def test_a_brace_overflow_is_denied_through_the_hook_process(hermetic_hook_proje
     output = hook_output(_run_hook(payload))
     assert output["permissionDecision"] == "deny"
     assert "brace expansion" in output["permissionDecisionReason"]
+
+
+# --- #321 review: parser regressions and older bypasses ---------------------
+# Each pair is a command that reads the vault and the same command over src/
+# (the control: the deny comes from the vault path, not from the form).
+# REGRESSIONS were denied on origin/main and allowed by the first parser
+# port; the tests keep that deny.
+REGRESSIONS = [
+    # A command word that is only a substitution has no text of its own.
+    ("$(echo cat) private_vault/a", "$(echo cat) src/a"),
+    ("`echo cat` private_vault/a", "`echo cat` src/a"),
+    ('"$(echo cat)" private_vault/a', '"$(echo cat)" src/a'),
+    # ...and the same empty word inside $(( )) hid the inner reader.
+    ("echo $(( $(cat private_vault/a) ))", "echo $(( $(cat src/a) ))"),
+    ("echo $(( `cat private_vault/a` ))", "echo $(( `cat src/a` ))"),
+    # A comment inside a backtick body ends at the closing backtick.
+    ("echo `echo a #x`; cat private_vault/a", "echo `echo a #x`; cat src/a"),
+    # ${...} is read to its own brace, with its substitutions and operand.
+    ("echo ${X:-$(cat private_vault/a)}", "echo ${X:-$(cat src/a)}"),
+    ('bash -c "${X:-cat private_vault/a}"', 'bash -c "${X:-cat src/a}"'),
+]
+
+# Allowed on origin/main too.
+OLDER_BYPASSES = [
+    ("cat ${X:-private_vault/a}", "cat ${X:-src/a}"),
+    ("cat ${X:+private_vault/a}", "cat ${X:+src/a}"),
+    # A shell runs its here-string.
+    ("bash <<< 'cat private_vault/a'", "bash <<< 'cat src/a'"),
+    ("sh <<<'cat private_vault/a'", "sh <<<'cat src/a'"),
+    # $'...' and $"..." are quotes; $'...' decodes its escapes.
+    ("cat $'private_vault/a'", "cat $'src/a'"),
+    ('cat $"private_vault/a"', 'cat $"src/a"'),
+    ("cat $'private_vaul\\x74/a'", "cat $'sr\\x63/a'"),
+    ("cat $'private_vaul\\164/a'", "cat $'sr\\143/a'"),
+    # The ) of a case pattern does not close $(...).
+    ("echo $(case x in x) cat private_vault/a;; esac)", "echo $(case x in x) cat src/a;; esac)"),
+    ("echo $(case x in (x) cat private_vault/a;; esac)", "echo $(case x in (x) cat src/a;; esac)"),
+    # An escaped backtick inside a backtick body nests a substitution.
+    ("echo `echo \\`cat private_vault/a\\``", "echo `echo \\`cat src/a\\``"),
+]
+
+
+@pytest.mark.parametrize("command", [deny for deny, _ in REGRESSIONS])
+def test_review_regressions_are_denied_again(hermetic_hook_project, command):
+    assert guard._matches_dump_command(command, str(hermetic_hook_project))
+
+
+@pytest.mark.parametrize("command", [allow for _, allow in REGRESSIONS])
+def test_review_regression_controls_are_allowed(hermetic_hook_project, command):
+    assert guard._matches_dump_command(command, str(hermetic_hook_project)) is None
+
+
+@pytest.mark.parametrize("command", [deny for deny, _ in OLDER_BYPASSES])
+def test_review_older_bypasses_are_denied(hermetic_hook_project, command):
+    assert guard._matches_dump_command(command, str(hermetic_hook_project))
+
+
+@pytest.mark.parametrize("command", [allow for _, allow in OLDER_BYPASSES])
+def test_review_older_bypass_controls_are_allowed(hermetic_hook_project, command):
+    assert guard._matches_dump_command(command, str(hermetic_hook_project)) is None
+
+
+def test_review_regressions_through_the_hook_process(hermetic_hook_project):
+    cwd = str(hermetic_hook_project)
+    for deny, allow in REGRESSIONS:
+        output = hook_output(_run_hook({"tool_name": "Bash", "tool_input": {"command": deny}, "cwd": cwd}))
+        assert output and output["permissionDecision"] == "deny", deny
+        assert _run_hook({"tool_name": "Bash", "tool_input": {"command": allow}, "cwd": cwd}).stdout.strip() == ""
+
+
+def test_a_match_is_never_an_empty_string(hermetic_hook_project):
+    """The deny was lost because the match was '' (falsy). Every form whose
+    command word has no text reports a non-empty match."""
+    cwd = str(hermetic_hook_project)
+    for command in ("$(echo cat) private_vault/a", '"" private_vault/a', "'' private_vault/a", "$X private_vault/a"):
+        hit = guard._matches_dump_command(command, cwd)
+        assert isinstance(hit, str) and hit, command
+    assert guard._matches_dump_command("$(echo cat) private_vault/a", cwd) == guard._COMPUTED
+    assert "computed at run time" in guard.reason(guard._COMPUTED)
+
+
+@pytest.fixture
+def sub_vault(hermetic_hook_project):
+    """A configured vault inside the project at sub/vault (PRIVATE_VAULT_PATH
+    relative), with a file and a sibling src/ under sub/."""
+    project = hermetic_hook_project
+    (project / ".claude").mkdir()
+    (project / "sub" / "vault").mkdir(parents=True)
+    (project / "sub" / "vault" / "f").write_text("{}", encoding="utf-8")
+    (project / "sub" / "src").mkdir()
+    (project / ".env").write_text("PRIVATE_VAULT_PATH=sub/vault\n", encoding="utf-8")
+    return project
+
+
+# (deny, allow) by location: no word holds the text "vault" except through
+# a path the configured vault resolves, so only the location rule decides.
+LOCATION_CASES = [
+    # Each reading of a command with a backslash keeps its own cd: the Bash
+    # reading's cd was applied a second time to the other reading's paths.
+    (r"cd sub; cat vault\f", r"cd sub; cat src\f"),
+    (r"cd sub; cat vault/f; echo a\b", r"cd sub; cat src/f; echo a\b"),
+    ("bash <<'EOF'\ncd sub\ncat vault\\f\nEOF\n", "bash <<'EOF'\ncd sub\ncat src\\f\nEOF\n"),
+    # A computed command word may be any reader, so its operands are paths.
+    ("$(echo cat) sub/vault/f", "$(echo cat) sub/src/f"),
+    ("$X sub/vault/f", "$X sub/src/f"),
+    ("$(echo sudo) $(echo cat) sub/vault/f", "$(echo sudo) $(echo cat) sub/src/f"),
+    ("bash <<< 'cat sub/vault/f'", "bash <<< 'cat sub/src/f'"),
+    ("cat ${X:-sub/vault/f}", "cat ${X:-sub/src/f}"),
+]
+
+
+@pytest.mark.parametrize("command", [deny for deny, _ in LOCATION_CASES])
+def test_review_location_cases_are_denied(sub_vault, command):
+    assert guard._matches_dump_command(command, str(sub_vault))
+
+
+@pytest.mark.parametrize("command", [allow for _, allow in LOCATION_CASES])
+def test_review_location_controls_are_allowed(sub_vault, command):
+    assert guard._matches_dump_command(command, str(sub_vault)) is None
+
+
+def test_the_cd_controls_still_deny_in_one_reading(sub_vault):
+    """Controls for the per-reading cd: the vault path spelled in one
+    reading only, and the plain cd, are denied as before."""
+    cwd = str(sub_vault)
+    for command in (r"cat sub\vault\f", "cd sub; cat vault/f", "cd sub && cat vault/f"):
+        assert guard._matches_dump_command(command, cwd), command
+
+
+def test_a_computed_directory_keeps_the_utility_name(sub_vault):
+    """Only a computed last component makes the command unknown: `$D/ls -R`
+    is still a recursive listing of an ancestor of the vault. Control: the
+    same listing of a directory beside it."""
+    cwd = str(sub_vault)
+    for command in ("$D/ls -R sub", "$(dirname x)/ls -R sub", "${D:-/bin}/ls -R sub"):
+        assert guard._matches_dump_command(command, cwd) == "ls", command
+    assert guard._matches_dump_command("$D/ls -R sub/src", cwd) is None
+
+
+def test_a_nested_shell_cd_does_not_move_the_outer_base(sub_vault):
+    """A nested shell's cd ends with it: the outer `cat vault/f` reads
+    <project>/vault/f. Control: the same cd inside the nested line moves
+    that line's base."""
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command("bash -c 'cd sub'; cat vault/f", cwd) is None
+    assert guard._matches_dump_command("bash -c 'cd sub; cat vault/f'", cwd)
+
+
+def test_a_herestring_is_text_for_a_command_that_is_not_a_shell(hermetic_hook_project):
+    """Only a shell runs its here-string. Control: the same word fed to bash."""
+    cwd = str(hermetic_hook_project)
+    assert guard._matches_dump_command("python - <<< 'cat x private_vault'", cwd) is None
+    assert guard._matches_dump_command("bash <<< 'cat x private_vault'", cwd)
+
+
+def test_a_parameter_operand_is_printed_text_for_echo(hermetic_hook_project):
+    """echo only prints the default; its substitution still runs. Control:
+    a reader given the same default."""
+    cwd = str(hermetic_hook_project)
+    assert guard._matches_dump_command("echo ${X:-private_vault/a}", cwd) is None
+    assert guard._matches_dump_command("echo ${X:-$(cat private_vault/a)}", cwd)
+    assert guard._matches_dump_command("cat ${X:-private_vault/a}", cwd)
+
+
+def test_case_outside_a_substitution_keeps_its_commands(hermetic_hook_project):
+    """A case at the top level and in a $(...) both expose the command after
+    a pattern; esac closes it, so a later ) closes the substitution again."""
+    cwd = str(hermetic_hook_project)
+    assert guard._matches_dump_command("case x in x) cat private_vault/a;; esac", cwd)
+    assert guard._matches_dump_command("echo $(case x in x) echo a;; esac) $(cat private_vault/a)", cwd)
+    assert guard._matches_dump_command("echo $(case x in x) echo a;; esac) $(cat src/a)", cwd) is None

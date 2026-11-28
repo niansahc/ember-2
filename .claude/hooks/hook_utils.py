@@ -33,8 +33,9 @@ definition:
     vault_guard.py, secret_dump_guard.py): stdin, the input caps
     (MAX_COMMAND_CHARS, MAX_PATH_CHARS), InputLimit denies, fail closed
     (deny_on_error), and the deny() decision on stdout.
-  - SHELL_TOOLS, PATH_FIELDS, and MAX_LIVE_BRACES / MAX_BRACE_WORDS for
-    env_guard.py's brace expansion.
+  - SHELL_TOOLS, PATH_FIELDS; MAX_LIVE_BRACES / MAX_BRACE_WORDS (brace
+    expansion in env_guard.py and in expand_braces), and MAX_DEPTH,
+    MAX_BRACE_STAGE, MAX_BRACE_STEPS (the parser and expand_braces).
 
 Deliberately pathlib- and typing-free: PreToolUse guards start a fresh
 Python process on every tool call, and those imports cost ~11 ms each time.
@@ -289,9 +290,9 @@ def env_references(env_path) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Shell scanning shared by the guards: quote state with backslash escapes,
-# command substitution, and heredocs. One scanner, so a quote or an escape is
-# read the same way by every rule.
+# env_guard.py's text scanner: quote state with backslash escapes, command
+# substitution, and heredocs. secret_dump_guard.py uses the parser below
+# (parse_shell) instead, so a change here does not reach it.
 # ---------------------------------------------------------------------------
 
 # Characters a backslash escapes, by quote state. Any other backslash is a
@@ -571,9 +572,11 @@ class Word:
     or "); `subs`: the parsed substitutions inside it; `src`: `text` with
     each substitution put back as $(body), the command line a nested shell
     receives; `start`/`end`: offsets in the command; `open`: ends inside a
-    quote left open; `escaped`: a backslash escape was read in it."""
+    quote left open; `escaped`: a backslash escape was read in it;
+    `params`: the operand text of each ${NAME<op>WORD} in it (the WORD a
+    default, alternative or pattern can put into the value)."""
 
-    __slots__ = ("text", "bare", "live", "parts", "subs", "src", "start", "end", "open", "escaped")
+    __slots__ = ("text", "bare", "live", "parts", "subs", "src", "start", "end", "open", "escaped", "params")
 
 
 class Heredoc:
@@ -599,10 +602,11 @@ class _WordBuilder:
     """A word being read: lists joined once by finish(), so a long word costs
     linear time."""
 
-    __slots__ = ("text", "bare", "live", "parts", "subs", "src", "start", "escaped")
+    __slots__ = ("text", "bare", "live", "parts", "subs", "src", "start", "escaped", "params")
 
     def __init__(self, start):
         self.text, self.bare, self.live, self.parts, self.subs, self.src = [], [], [], [], [], []
+        self.params = []
         self.start = start
         self.escaped = False
 
@@ -627,7 +631,60 @@ class _WordBuilder:
         word.src = "".join(self.src)
         word.start, word.end, word.open = self.start, end, open_quote
         word.escaped = self.escaped
+        word.params = self.params
         return word
+
+
+# The parameter and operator at the start of a ${...} body: ${#X}, ${!X},
+# ${X[k]}, ${X:-w}, ${X#p}, ${X//p/r}, ${X^^}, ${X:1:2}, ...
+_PARAM_NAME = re.compile(r"[!#]?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(?:\[[^\]]*\])?")
+_PARAM_OP = re.compile(r":?[-=?+]|##?|%%?|/[/#%]?|\^\^?|,,?|@|:")
+
+
+def _param_operand(body: str) -> str:
+    """The WORD of a ${NAME<op>WORD} body, the text that can become part of
+    the value; the whole body when it does not start with a parameter."""
+    name = _PARAM_NAME.match(body)
+    if not name:
+        return body
+    rest = body[name.end() :]
+    op = _PARAM_OP.match(rest)
+    return rest[op.end() :] if op else rest
+
+
+# Bash $'...' escapes with a fixed value.
+_ANSI_SIMPLE = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+    "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+_ANSI_NUMERIC = (
+    ("x", re.compile(r"[0-9A-Fa-f]{1,2}"), 16),
+    ("u", re.compile(r"[0-9A-Fa-f]{1,4}"), 16),
+    ("U", re.compile(r"[0-9A-Fa-f]{1,8}"), 16),
+)
+_OCTAL = re.compile(r"[0-7]{1,3}")
+
+
+def _ansi_escape(s: str, i: int) -> tuple:
+    """(text, length) of the $'...' escape whose backslash is at s[i]: \\n,
+    \\xHH, \\NNN, \\uHHHH, \\cX, ... An unknown escape is kept as written."""
+    c = s[i + 1]
+    if c in _ANSI_SIMPLE:
+        return _ANSI_SIMPLE[c], 2
+    if c == "c" and i + 2 < len(s):
+        return chr(ord(s[i + 2]) & 0x1F), 3
+    for letter, digits, base in _ANSI_NUMERIC:
+        if c == letter:
+            m = digits.match(s, i + 2)
+            if m:
+                try:
+                    return chr(int(m[0], base)), 2 + len(m[0])
+                except (ValueError, OverflowError):
+                    break
+    m = _OCTAL.match(s, i + 1)
+    if m:
+        return chr(int(m[0], 8) & 0xFF), 1 + len(m[0])
+    return s[i : i + 2], 2
 
 
 class _ShellParser:
@@ -678,6 +735,80 @@ class _ShellParser:
         heredoc.terminated = False
         return heredoc
 
+    def backtick(self, level: int, in_double: bool = False) -> tuple:
+        """(Script, body) for the backtick substitution whose body starts at
+        s[i]. As in Bash, the body ends at the first unescaped backtick
+        (quotes and comments inside do not hide it), \\$ \\` \\\\ (and \\"
+        inside double quotes) lose their backslash, and the result is parsed
+        as a command of its own, so `\\`...\\`` nests a substitution."""
+        s, n = self.s, len(self.s)
+        unescape = '$`\\"' if in_double else "$`\\"
+        body: list = []
+        j = self.i
+        while j < n:
+            c = s[j]
+            if c == "\\" and self.escapes and j + 1 < n:
+                body.append(s[j + 1] if s[j + 1] in unescape else s[j : j + 2])
+                j += 2
+                continue
+            j += 1
+            if c == "`":
+                break
+            body.append(c)
+        self.i = j
+        text = "".join(body)
+        return _ShellParser(text, "bash", not self.escapes).script(level, None, False), text
+
+    def param(self, level: int, in_double: bool, subs: list, operands: list) -> str:
+        """The raw text of the ${...} whose `$` is at s[i], read to its own
+        closing brace: quotes, nested ${...}, $(...) and backticks inside
+        it are followed. Their substitutions go to `subs` and the operand
+        text of each ${NAME<op>WORD} (_param_operand) to `operands`, with
+        quotes kept as text."""
+        if level > MAX_DEPTH:
+            raise NestingLimit
+        s, n = self.s, len(self.s)
+        start = self.i
+        self.i += 2
+        body: list = []
+        quote = None
+        while self.i < n:
+            c = s[self.i]
+            nxt = s[self.i + 1] if self.i + 1 < n else None
+            if quote == "'":
+                quote = None if c == "'" else quote
+                body.append(c)
+                self.i += 1
+            elif c == "\\" and self.escapes and nxt is not None:
+                body.append(nxt)
+                self.i += 2
+            elif c == "$" and nxt == "(":
+                arith = s[self.i + 2 : self.i + 3] == "("
+                self.i += 2
+                subs.append(self.script(level + 1, ")", arith))
+                body.append(" ")
+            elif c == "`" and self.bash:
+                self.i += 1
+                subs.append(self.backtick(level + 1, in_double or quote == '"')[0])
+                body.append(" ")
+            elif c == "$" and nxt == "{":
+                self.param(level + 1, in_double or quote == '"', subs, operands)
+                body.append(" ")
+            elif c == "}" and quote is None:
+                self.i += 1
+                break
+            else:
+                if c == '"':
+                    quote = None if quote == '"' else '"'
+                elif c == "'" and quote is None and not in_double:
+                    quote = "'"
+                body.append(c)
+                self.i += 1
+        operand = _param_operand("".join(body))
+        if operand.strip():
+            operands.append(operand)
+        return s[start : self.i]
+
     def read_bodies(self, heredocs: list, level: int) -> None:
         """The bodies of `heredocs`, one after another from s[i] (the line
         after the operator)."""
@@ -710,18 +841,23 @@ class _ShellParser:
                 if c == "\\":
                     j += 2
                     continue
-                if (c == "$" and s[j + 1 : j + 2] == "(") or c == "`":
-                    self.i = j + 1 if c == "`" else j + 2
-                    arith = s[self.i : self.i + 1] == "("
-                    heredoc.subs.append(self.script(level + 1, "`" if c == "`" else ")", arith))
+                if c == "`":
+                    self.i = j + 1
+                    heredoc.subs.append(self.backtick(level + 1)[0])
+                    j = self.i
+                    continue
+                if c == "$" and s[j + 1 : j + 2] == "(":
+                    self.i = j + 2
+                    heredoc.subs.append(self.script(level + 1, ")", s[self.i : self.i + 1] == "("))
                     j = self.i
                     continue
                 j += 1
             self.i = following
 
     def script(self, level: int, close, arith: bool) -> Script:
-        """One script level: the whole command, or a substitution body ending
-        at `close` (")" or "`"). `arith`: a $(( )) body, where << is a shift."""
+        """One script level: the whole command, or a $(...) body ending at
+        `close` (")"). `arith`: a $(( )) body, where << is a shift. A
+        backtick body is parsed on its own (backtick())."""
         if level > MAX_DEPTH:
             raise NestingLimit
         s, n, bash, escapes = self.s, len(self.s), self.bash, self.escapes
@@ -729,7 +865,9 @@ class _ShellParser:
         pending: list = []
         word = None
         quote = None
+        ansi = False  # the open ' quote is a $'...' string, where \ escapes
         parens = 0
+        cases = 0  # open `case` commands: a bare ) ends a pattern there
 
         def cur() -> _WordBuilder:
             nonlocal word
@@ -741,24 +879,39 @@ class _ShellParser:
             cur().add("/" if ch == "\\" else ch, quote, literal)
 
         def flush() -> None:
-            nonlocal word
+            nonlocal word, cases
             if word is not None:
-                tokens.append(word.finish(self.i, quote is not None))
+                done = word.finish(self.i, quote is not None)
+                prev = tokens[-1] if tokens else None
+                starts = prev is None or (isinstance(prev, str) and "<" not in prev and ">" not in prev) or (
+                    isinstance(prev, Word) and prev.text in _START_KEYWORDS
+                )
+                if starts and done.text == done.bare and not done.subs:
+                    if done.text == "case":
+                        cases += 1
+                    elif done.text == "esac" and cases:
+                        cases -= 1
+                tokens.append(done)
             word = None
 
-        def sub(skip: int, end: str) -> None:
-            is_arith = end == ")" and s[self.i + skip : self.i + skip + 1] == "("
+        def sub() -> None:
+            """The $(...) or <(...) whose body starts at s[i + 2]."""
+            is_arith = s[self.i + 2 : self.i + 3] == "("
             builder = cur()
-            self.i += skip
+            self.i += 2
             body_start = self.i
-            builder.subs.append(self.script(level + 1, end, is_arith))
+            builder.subs.append(self.script(level + 1, ")", is_arith))
             builder.src.append(f"$({s[body_start : max(body_start, self.i - 1)]})")
 
         def in_quote() -> None:
-            nonlocal quote
+            nonlocal quote, ansi
             if s[self.i] == quote:
                 self.i += 1
-                quote = None
+                quote, ansi = None, False
+            elif ansi and s[self.i] == "\\" and self.i + 1 < n and escapes:
+                text, size = _ansi_escape(s, self.i)
+                append(text, True)
+                self.i += size
             else:
                 append(s[self.i])
                 self.i += 1
@@ -779,19 +932,33 @@ class _ShellParser:
                     append(nxt, True)
                     word.escaped = True
                     self.i += 2
-            elif close == "`" and c == "`":
-                flush()
-                self.i += 1
-                break
             elif c == "$" and nxt == "(":
-                sub(2, ")")
+                sub()
             elif bash and c == "`":
-                sub(1, "`")
+                builder = cur()
+                self.i += 1
+                inner, body = self.backtick(level + 1, quote == '"')
+                builder.subs.append(inner)
+                builder.src.append(f"$({body})")
+            elif c == "$" and nxt == "{":
+                builder = cur()
+                raw = self.param(level + 1, quote == '"', builder.subs, builder.params)
+                builder.add(raw.replace("\\", "/"), quote, True)
             elif quote == '"':
                 in_quote()
+            elif bash and c == "$" and nxt in ("'", '"'):
+                # $'...' (escapes decoded) and $"..." (a translated "...").
+                quote, ansi = nxt, nxt == "'"
+                cur()
+                self.i += 2
             elif c in "\"'":
                 quote = c
                 cur()
+                self.i += 1
+            elif close == ")" and c == ")" and parens == 0 and cases:
+                # The ) of a case pattern: the command after it is its own pipeline.
+                flush()
+                tokens.append(";")
                 self.i += 1
             elif close == ")" and c == ")" and parens == 0:
                 flush()
@@ -810,15 +977,10 @@ class _ShellParser:
             elif c == "#" and word is None:
                 nl = s.find("\n", i)
                 self.i = n if nl < 0 else nl
-            elif c == "$" and nxt == "{":
-                end = s.find("}", i)
-                stop = n if end < 0 else end + 1
-                cur().add(s[i:stop].replace("\\", "/"), quote, True)
-                self.i = stop
             elif bash and c in "<>" and nxt == "(":
                 # Process substitution: a word of its own (a /dev/fd name).
                 flush()
-                sub(2, ")")
+                sub()
                 flush()
             elif c in "()":
                 flush()
@@ -856,19 +1018,25 @@ def parse_shell(command: str, flavor: str = "bash", depth: int = 0, backslash_li
     outside quotes \\x is a literal x and a backslash-newline joins lines. A
     quote left open runs to the end of the command and its text is still
     read. A newline is the `;` operator, and `#` at a word start begins a
-    comment. With `backslash_literal` every backslash is a path separator
+    comment. $'...' decodes its escapes and $"..." is "..."; ${...} is read
+    to its own closing brace, its substitutions parsed and its operand kept
+    (Word.params); a backtick body ends at the first unescaped backtick and
+    is parsed on its own; the ) of a case pattern in $(...) does not close
+    it. With `backslash_literal` every backslash is a path separator
     (`/`) instead, the reading PowerShell and cmd would give. Raises
     NestingLimit past MAX_DEPTH."""
     return _ShellParser(command, flavor, backslash_literal).script(depth, None, False)
 
 
 class Stage:
-    """One pipe stage: its words, redirection targets and heredocs."""
+    """One pipe stage: its words, redirection targets and heredocs.
+    `herestrings`: the redirection targets that are here-strings (<<< w),
+    text the command reads on stdin."""
 
-    __slots__ = ("words", "redirs", "heredocs")
+    __slots__ = ("words", "redirs", "heredocs", "herestrings")
 
     def __init__(self):
-        self.words, self.redirs, self.heredocs = [], [], []
+        self.words, self.redirs, self.heredocs, self.herestrings = [], [], [], []
 
 
 def pipelines(script: Script) -> list:
@@ -878,7 +1046,7 @@ def pipelines(script: Script) -> list:
     out = [[Stage()]]
     pipeline = out[0]
     stage = pipeline[0]
-    redirect = False
+    redirect = herestring = False
 
     def begin():
         nonlocal pipeline, stage
@@ -891,15 +1059,17 @@ def pipelines(script: Script) -> list:
             stage.heredocs.append(token)
         elif isinstance(token, Word):
             (stage.redirs if redirect else stage.words).append(token)
-            redirect = False
+            if herestring:
+                stage.herestrings.append(token)
+            redirect = herestring = False
         elif token in ("|", "|&"):
             stage = Stage()
             pipeline.append(stage)
         elif any(c in token for c in ";(){}") or token in ("&&", "||", "&"):
             begin()
-            redirect = False
+            redirect = herestring = False
         elif "<" in token or ">" in token:
-            redirect = True
+            redirect, herestring = True, token == "<<<"
     return [p for p in ([st for st in p if st.words or st.redirs or st.heredocs] for p in out) if p]
 
 
@@ -1078,6 +1248,7 @@ def output_words(script: Script, level: int, literal=frozenset(), budget=None) -
                 if budget[0] < 0:
                     raise BraceOverflow
             out.extend(texts)
+        out.extend(token.params)
         for inner in token.subs:
             out.extend(output_words(inner, level + 1, literal, budget))
     return out
@@ -1214,8 +1385,9 @@ MAX_COMMAND_CHARS = 16384
 # A path or pattern field (PATH_FIELDS) longer than this is denied before it
 # is checked: brace expansion and path resolution grow with its length.
 MAX_PATH_CHARS = 4096
-# Brace expansion (env_guard.py): `{` in one pattern, and alternatives one
-# pattern expands to. Expansion is exponential in the brace sets.
+# Brace expansion (env_guard.py, and expand_braces for secret_dump_guard.py):
+# `{` in one pattern or word, and alternatives one expands to. Expansion is
+# exponential in the brace sets.
 MAX_LIVE_BRACES = 256
 MAX_BRACE_WORDS = 256
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})

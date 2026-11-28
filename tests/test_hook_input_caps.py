@@ -416,6 +416,48 @@ def test_a_deep_cd_chain_is_stopped_by_the_cost_budget_in_time(in_repo_vault_pro
             assert out is None
 
 
+# Redirection floods: every target of a stage is classified as an input or an
+# output once. The backslash makes the command read twice.
+_REDIRECT_FLOODS = {
+    "inputs": "cat " + "<a" * 8000,
+    "inputs-two-readings": "cat a\\b " + "<a" * 8000,
+    "inputs-printed": "cat $(echo " + "<a " * 4000 + ")",
+    "mixed": "cat a\\b " + "<a >b" * 3200,
+}
+
+
+@pytest.mark.parametrize("guard", SHELL_GUARDS)
+@pytest.mark.parametrize("name", sorted(_REDIRECT_FLOODS))
+def test_hook_process_checks_a_redirection_flood_in_time(guard, name, in_repo_vault_project):
+    """A vault directory exists, so the targets are resolved against it."""
+    command = _REDIRECT_FLOODS[name]
+    assert len(command) <= MAX_COMMAND_CHARS
+    payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
+    start = time.perf_counter()
+    result = run_hook(guard, payload, cwd=in_repo_vault_project)
+    elapsed = time.perf_counter() - start
+    assert result.returncode == 0 and "could not complete" not in result.stdout
+    assert elapsed < 3.0, f"took {elapsed:.2f} s"
+
+
+def test_a_redirection_flood_is_checked_to_its_last_target(in_repo_vault_project):
+    """Control for the test above: the flood is really classified. Its last
+    target names the vault, and the read is denied, in time; without it
+    the flood is allowed."""
+    for last, denied in (("<private_vault/top.json", True), ("<src/x", False)):
+        command = "cat a\\b " + "<a" * 7980 + " " + last
+        assert len(command) <= MAX_COMMAND_CHARS
+        payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
+        start = time.perf_counter()
+        out = hook_output(run_hook("secret_dump_guard.py", payload, cwd=in_repo_vault_project))
+        elapsed = time.perf_counter() - start
+        assert elapsed < 3.0, f"took {elapsed:.2f} s"
+        if denied:
+            assert out is not None and "'cat' against a vault path" in out["permissionDecisionReason"]
+        else:
+            assert out is None
+
+
 _ENV_NAME = "." + "env"
 
 

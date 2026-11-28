@@ -69,8 +69,8 @@ Rules:
    (src/**/*.py).
 
 Shared with secret_dump_guard.py: names_vault_path(), vault_dirs(),
-inside_vault(), above_vault(), path_forms() (one definition of "a vault
-path"); absolute_path() lives in hook_utils.py. Paths are plain strings:
+inside_vault() / covers_vault(), above_vault(), path_forms() (one
+definition of "a vault path"); absolute_path() lives in hook_utils.py. Paths are plain strings:
 this runs as a fresh process on every tool call, and pathlib/typing
 imports cost ~11 ms.
 
@@ -324,11 +324,16 @@ def vault_dirs() -> list[Vault]:
     return vaults
 
 
+def covers_vault(forms: list[list[str]], vaults: list[Vault]) -> bool:
+    """True when a path (as `path_forms` components) can name a location at
+    or under one of `vaults`."""
+    return any(_covers(f, v) for f in forms for vault in vaults for v in vault.forms)
+
+
 def inside_vault(candidate: str, base: str, vaults: list[Vault]) -> bool:
     """True when `candidate` (a path or glob, relative to `base`) can name
     a location at or under one of `vaults`."""
-    forms = path_forms(candidate, base)
-    return any(_covers(f, v) for f in forms for vault in vaults for v in vault.forms)
+    return covers_vault(path_forms(candidate, base), vaults)
 
 
 def above_vault(forms: list[list[str]], vault: Vault) -> bool:

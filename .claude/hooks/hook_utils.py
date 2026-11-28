@@ -29,6 +29,11 @@ definition:
     with their quoting, substitutions, heredocs, pipe stages, Bash brace
     expansion, heredoc bodies no command runs). A Python port of the
     ember-2-installer parser (.claude/hooks/hook-utils.cjs).
+  - KEYWORDS, WRAPPERS, CHDIR_FLAGS, wrapper_options() / command_start():
+    the command a stage runs past keywords, assignments and wrappers (sudo,
+    env, time, ...) with their options, and the directory a wrapper runs it
+    in (secret_dump_guard.py, and the git/gh prose rule of
+    literal_heredocs).
   - run_hook(): the one entry of the three PreToolUse guards (env_guard.py,
     vault_guard.py, secret_dump_guard.py): stdin, the input caps
     (MAX_COMMAND_CHARS, MAX_PATH_CHARS), InputLimit denies, fail closed
@@ -903,7 +908,7 @@ class _ShellParser:
                 done = word.finish(self.i, quote is not None)
                 prev = tokens[-1] if tokens else None
                 starts = prev is None or (isinstance(prev, str) and "<" not in prev and ">" not in prev) or (
-                    isinstance(prev, Word) and prev.text in _START_KEYWORDS
+                    isinstance(prev, Word) and prev.text in KEYWORDS
                 )
                 if starts and done.text == done.bare and not done.subs:
                     if done.text == "case":
@@ -1287,11 +1292,13 @@ def output_words(script: Script, level: int, literal=frozenset(), budget=None) -
 # Heredoc bodies no command runs
 # ---------------------------------------------------------------------------
 
-# Words that can open a stage before the command it runs.
-_START_KEYWORDS = frozenset({"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!"})
+# Words that can open a stage before the command it runs. One set for the
+# parser, command_start and secret_dump_guard._core; a brace never reaches
+# them, since the parser makes { and } separators.
+KEYWORDS = frozenset({"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!"})
 # The wrappers that run the next word as the command, with the flags of each
-# that take a value (GNU and sudo 1.9 options). One table for command_start
-# and secret_dump_guard._core.
+# that take a value (GNU and sudo 1.9 options), read by wrapper_options. One
+# table for command_start and secret_dump_guard._core.
 WRAPPERS = {
     "sudo": frozenset({
         "-a", "-C", "-c", "-D", "-g", "-h", "-p", "-R", "-r", "-T", "-t", "-U", "-u",
@@ -1310,21 +1317,54 @@ WRAPPERS = {
 CHDIR_FLAGS = {"sudo": ("-D", "--chdir"), "env": ("-C", "--chdir")}
 
 
+def wrapper_options(name: str, words: list, i: int) -> tuple:
+    """The options of wrapper `name` (a WRAPPERS key) from words[i], read as
+    getopt reads them: (end, values). `end` is the index of the first word
+    past them, the command; `values` holds (flag, value, k) for each option
+    given a value, k the index of the word holding it. In a short cluster
+    the first value letter takes the rest of the cluster or the next word
+    (`sudo -iu root`, `env -iC dir`, `-Ddir`); `--` ends the options."""
+    flags = WRAPPERS[name]
+    letters = {f[1] for f in flags if len(f) == 2}
+    values = []
+    n = len(words)
+    while i < n and words[i].startswith("-") and len(words[i]) > 1:
+        word = words[i]
+        i += 1
+        if word == "--":
+            break
+        if word.startswith("--"):
+            flag, eq, value = word.partition("=")
+            if eq:
+                values.append((flag, value, i - 1))
+            elif flag in flags and i < n:
+                values.append((flag, words[i], i))
+                i += 1
+            continue
+        for k in range(1, len(word)):
+            if word[k] in letters:
+                if k + 1 < len(word):
+                    values.append(("-" + word[k], word[k + 1 :], i - 1))
+                elif i < n:
+                    values.append(("-" + word[k], words[i], i))
+                    i += 1
+                break
+    return i, values
+
+
 def command_start(words: list) -> int:
     """The index in `words` (texts of one stage) of the command the stage
-    runs: keywords, VAR=value and WRAPPERS skipped."""
+    runs: KEYWORDS, VAR=value and WRAPPERS with their options skipped."""
     i = 0
     while i < len(words):
         word = words[i]
-        if word in _START_KEYWORDS or _ASSIGNMENT_WORD.match(word):
+        if word in KEYWORDS or _ASSIGNMENT_WORD.match(word):
             i += 1
             continue
-        value_flags = WRAPPERS.get(command_name(word))
-        if value_flags is None:
+        name = command_name(word)
+        if name not in WRAPPERS:
             break
-        i += 1
-        while i < len(words) and (words[i].startswith("-") or _ASSIGNMENT_WORD.match(words[i])):
-            i += 2 if words[i] in value_flags else 1
+        i = wrapper_options(name, words, i + 1)[0]
     return i
 
 

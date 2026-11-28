@@ -304,6 +304,118 @@ def test_hook_process_checks_a_heredoc_flood_in_time(guard, name, hermetic_hook_
     assert elapsed < 3.0, f"took {elapsed:.2f} s"
 
 
+# Brace and backslash floods: a long word whose braces expand to the per-word
+# cap, typed or printed by a substitution, with a backslash elsewhere so the
+# command is read both ways. Brace expansion has to finish them in time
+# without rescanning the word on each step.
+_PAD = "x" * 16300
+_BRACE_FLOODS = {
+    "typed": "cat a\\b " + _PAD + "{a,b}" * 8,
+    "printed-only": "echo a\\b " + _PAD + "{a,b}" * 8,
+    "substitution": "echo $(echo " + _PAD + "{a,b}" * 8 + ")",
+    "substitution-two-readings": "echo a\\b $(echo " + _PAD + "{a,b}" * 8 + ")",
+    "live-braces": "echo a\\b " + "{" * MAX_LIVE_BRACES + "a" * 16000,
+    "many-words": "cat a\\b " + " ".join(["w" * 500 + "{a,b}" * 8] * 30),
+}
+
+
+@pytest.mark.parametrize("guard", SHELL_GUARDS)
+@pytest.mark.parametrize("name", sorted(_BRACE_FLOODS))
+def test_hook_process_checks_a_brace_flood_in_time(guard, name, in_repo_vault_project):
+    """A vault directory exists, so the expanded words are also resolved
+    against it (the costly half). A deny past the brace caps is a finished
+    check; only the error deny is a failure."""
+    command = _BRACE_FLOODS[name]
+    assert len(command) <= MAX_COMMAND_CHARS
+    payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
+    start = time.perf_counter()
+    result = run_hook(guard, payload, cwd=in_repo_vault_project)
+    elapsed = time.perf_counter() - start
+    assert result.returncode == 0 and "could not complete" not in result.stdout
+    assert elapsed < 3.0, f"took {elapsed:.2f} s"
+
+
+def test_a_brace_flood_is_expanded_to_its_last_word_within_the_bound(in_repo_vault_project):
+    """Control for the test above: the timed flood really expands. Its last
+    alternative names the vault, and the read is denied by name, in time."""
+    command = "cat a\\b " + _PAD + "{a,b}" * 7 + "{a,/private_vault}/x"
+    assert len(command) <= MAX_COMMAND_CHARS
+    payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
+    start = time.perf_counter()
+    out = hook_output(run_hook("secret_dump_guard.py", payload, cwd=in_repo_vault_project))
+    elapsed = time.perf_counter() - start
+    assert out is not None and "'cat' against a vault path" in out["permissionDecisionReason"]
+    assert elapsed < 3.0, f"took {elapsed:.2f} s"
+
+
+# cd floods: secret_dump_guard finds the directories a command may run in
+# once, caps them (MAX_BASES, MAX_BASE_STEPS) and charges each path check
+# against them by the components it resolves (MAX_BASE_COST). The deep
+# chains are just under the directory cap, where each check walks a long
+# path: the cost budget, not the count, has to stop them in time.
+_CD_FLOODS = {
+    "per-reading": "cd sub\\x; cat a; " * 900,
+    "distinct-chain": "".join(f"cd d{k}; " for k in range(1500)) + "cat a",
+    "up-and-down": "cd ..; cd a; " * 1200 + "cat f",
+    "one-cd-many-paths": "cd a; cat " + " ".join(f"p{k}" for k in range(2700)),
+    "deep-chain-few-paths": "cd a;" * 255 + " cat x y z w",
+    "deep-chain-one-path": "cd a;" * 255 + " cat x",
+    "four-cds-many-roots": "cd a; cd b; cd c; cd d; find " + "x " * 8000,
+    "four-cds-distinct-roots": "cd a; cd b; cd c; cd d; grep -r K " + " ".join(f"r{k}" for k in range(2500)),
+    "absolute-chain": "".join(f"cd /x{k}; " for k in range(200)) + "cat a b c",
+}
+
+
+@pytest.mark.parametrize("guard", SHELL_GUARDS)
+@pytest.mark.parametrize("name", sorted(_CD_FLOODS))
+def test_hook_process_checks_a_cd_flood_in_time(guard, name, in_repo_vault_project):
+    """A vault directory exists, so the reads are resolved against the
+    directories. A deny past the base caps is a finished check; only the
+    error deny is a failure."""
+    command = _CD_FLOODS[name]
+    assert len(command) <= MAX_COMMAND_CHARS
+    payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
+    start = time.perf_counter()
+    result = run_hook(guard, payload, cwd=in_repo_vault_project)
+    elapsed = time.perf_counter() - start
+    assert result.returncode == 0 and "could not complete" not in result.stdout
+    assert elapsed < 3.0, f"took {elapsed:.2f} s"
+
+
+def test_a_cd_flood_is_denied_by_the_base_caps_in_time(in_repo_vault_project):
+    """Control for the test above: the per-reading flood is really checked.
+    It is denied with the base-cap reason, in time, and its first ten
+    repeats, under the caps, are checked and allowed."""
+    unit = "cd sub\\x; cat a; "
+    for count, denied in ((900, True), (10, False)):
+        payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=unit * count)
+        start = time.perf_counter()
+        out = hook_output(run_hook("secret_dump_guard.py", payload, cwd=in_repo_vault_project))
+        elapsed = time.perf_counter() - start
+        assert elapsed < 3.0, f"took {elapsed:.2f} s"
+        if denied:
+            assert out is not None and "changes directory in more ways" in out["permissionDecisionReason"]
+        else:
+            assert out is None
+
+
+def test_a_deep_cd_chain_is_stopped_by_the_cost_budget_in_time(in_repo_vault_project):
+    """Control for the deep-chain floods: the 255-deep chain is under the
+    directory cap and is denied by the cost budget, in time; the same reads
+    after a 20-deep chain are checked and allowed."""
+    for depth, denied in ((255, True), (20, False)):
+        command = "cd a;" * depth + " cat x y z w"
+        payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
+        start = time.perf_counter()
+        out = hook_output(run_hook("secret_dump_guard.py", payload, cwd=in_repo_vault_project))
+        elapsed = time.perf_counter() - start
+        assert elapsed < 3.0, f"took {elapsed:.2f} s"
+        if denied:
+            assert out is not None and "costing over" in out["permissionDecisionReason"]
+        else:
+            assert out is None
+
+
 _ENV_NAME = "." + "env"
 
 

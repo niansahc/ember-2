@@ -22,6 +22,8 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import time
+from pathlib import PurePath
 from types import SimpleNamespace
 
 import pytest
@@ -447,12 +449,17 @@ def test_single_quoted_substitution_is_literal(hermetic_hook_project):
     assert guard._matches_dump_command("echo `cat private_vault/a.json`", cwd) is not None
 
 
-def test_quoted_heredoc_body_is_literal_text(hermetic_hook_project):
+def test_quoted_heredoc_body_is_literal_text_only_for_a_receiver_that_stores_it(hermetic_hook_project):
+    """A quoted-delimiter body fed to tee is text no command receives. Fed to
+    a bare cat it is printed, and is scanned (as the ember-2-installer guard
+    scans it). Control: behind a bare delimiter tee's body runs its
+    substitution."""
     cwd = str(hermetic_hook_project)
-    prose = "cat <<'EOF'\nsee private_vault/a.json and $(cat private_vault/a.json)\nEOF\n"
-    assert guard._matches_dump_command(prose, cwd) is None
-    # Control: the same body behind a bare delimiter runs its substitution.
-    assert guard._matches_dump_command(prose.replace("'EOF'", "EOF"), cwd) is not None
+    body = "see private_vault/a.json and $(cat private_vault/a.json)"
+    stored = f"tee notes.txt <<'EOF'\n{body}\nEOF\n"
+    assert guard._matches_dump_command(stored, cwd) is None
+    assert guard._matches_dump_command(f"cat <<'EOF'\n{body}\nEOF\n", cwd) is not None
+    assert guard._matches_dump_command(stored.replace("'EOF'", "EOF"), cwd) is not None
 
 
 def _nest(inner: str, levels: int) -> str:
@@ -829,16 +836,18 @@ def test_substitution_words_check_a_configured_vault_by_location(configured):
     assert guard._matches_dump_command(f"cat $(echo {configured.outside.as_posix()}/notes.txt)", cwd) is None
 
 
-# A body is dropped only for a receiver that stores or displays it.
+# A body is dropped only for a receiver that stores it (a bare top-level cat
+# prints it, so it is scanned, as in the ember-2-installer guard).
 INERT_HEREDOC = [
-    "cat <<'EOF'\n{body}\nEOF\n",
-    "cat > notes.txt <<'EOF'\n{body}\nEOF\n",
     "tee notes.txt <<'EOF'\n{body}\nEOF\n",
     "git commit -F - <<'EOF'\n{body}\nEOF\n",
     "gh pr create --body-file - <<'EOF'\n{body}\nEOF\n",
     "git commit -m \"$(cat <<'EOF'\n{body}\nEOF\n)\"",
 ]
 SCRIPT_RECEIVERS = [
+    "cat <<'EOF'\n{body}\nEOF\n",
+    "cat > run.sh <<'EOF'\n{body}\nEOF\n",
+    "cat > run.sh <<EOF\n{body}\nEOF\n",
     "bash <<'EOF'\n{body}\nEOF\n",
     "python3.12 <<'EOF'\n{body}\nEOF\n",
     "python <<'EOF'\n{body}\nEOF\n",
@@ -1027,14 +1036,17 @@ def test_comment_text_is_not_a_command(hermetic_hook_project):
     assert guard._matches_dump_command("cat src/a\ncat private_vault/x", cwd) is not None
 
 
-def test_strip_comments_units():
-    strip = guard._strip_comments
-    assert strip("a # b\nc") == "a \nc"
-    assert strip("a#b") == "a#b"
-    assert strip("'# x'") == "'# x'"
-    assert strip("echo $#") == "echo $#"
-    assert strip(r"echo \# x") == r"echo \# x"
-    assert strip("x;# y") == "x;"  # control: a # after a separator starts a word
+@pytest.mark.parametrize(
+    "command",
+    ["cat a#b private_vault/x", "cat '# x' private_vault/x", "cat $# private_vault/x", r"cat \# private_vault/x"],
+)
+def test_a_hash_inside_a_word_quoted_or_escaped_is_not_a_comment(hermetic_hook_project, command):
+    assert guard._matches_dump_command(command, str(hermetic_hook_project)) is not None
+
+
+def test_a_hash_after_a_separator_starts_a_comment(hermetic_hook_project):
+    """Control for the test above: a # that starts a word after `;`."""
+    assert guard._matches_dump_command("cat src/a;# cat private_vault/x", str(hermetic_hook_project)) is None
 
 
 BASH_C_OPTIONS = [
@@ -1072,3 +1084,592 @@ def test_a_command_word_reading_nested_command_is_an_ordinary_match(hermetic_hoo
     assert isinstance(guard._matches_dump_command(_nest("echo hi", 9), cwd), guard._NestedTooDeep)
     payload = {"tool_name": "Bash", "tool_input": {"command": '"nested command" private_vault/x'}, "cwd": cwd}
     assert "more than 8 levels" not in hook_output(_run_hook(payload))["permissionDecisionReason"]
+
+
+# --- parity with the ember-2-installer guards: the shell tokenizer ----------
+# Each pair is a command the installer's parser denies, and a near-identical
+# benign command (the control).
+TOKENIZER_PARITY = [
+    # Bash brace expansion runs before the rules.
+    ("cat private_{vault,x}/f", "cat private_{docs,x}/f"),
+    ("cat {src/a,private_vault/x}", "cat {src/a,src/b}"),
+    ("cat private_vaul{a..z}/x", "cat private_doc{a..z}/x"),
+    # A Bash backslash before any character is an escape.
+    (r"cat private_vau\lt/x", r"cat READ\ME.md"),
+    # An unterminated quote runs to the end; the words before it are read.
+    ("cat private_vault/x '", "cat README.md '"),
+    ('cat private_vault/x "', 'cat README.md "'),
+    # A top-level cat heredoc prints its body, which is scanned.
+    ("cat <<'EOF' > run.sh\ncat private_vault/x\nEOF\n", "cat <<'EOF' > run.sh\ncat README.md\nEOF\n"),
+]
+
+
+@pytest.mark.parametrize("command", [deny for deny, _ in TOKENIZER_PARITY])
+def test_tokenizer_parity_denies(hermetic_hook_project, command):
+    assert guard._matches_dump_command(command, str(hermetic_hook_project)) is not None
+
+
+@pytest.mark.parametrize("command", [allow for _, allow in TOKENIZER_PARITY])
+def test_tokenizer_parity_controls_are_allowed(hermetic_hook_project, command):
+    assert guard._matches_dump_command(command, str(hermetic_hook_project)) is None
+
+
+def test_tokenizer_parity_through_the_hook_process(hermetic_hook_project):
+    cwd = str(hermetic_hook_project)
+    denied = hook_output(_run_hook({"tool_name": "Bash", "tool_input": {"command": "cat private_{vault,x}/f"}, "cwd": cwd}))
+    assert denied["permissionDecision"] == "deny"
+    allowed = _run_hook({"tool_name": "Bash", "tool_input": {"command": "cat private_{docs,x}/f"}, "cwd": cwd})
+    assert allowed.stdout.strip() == ""
+
+
+def test_a_brace_expansion_past_the_caps_is_denied(hermetic_hook_project):
+    """A reader whose words cannot all be expanded cannot be checked. Control:
+    a print command that ends its pipeline may overflow (its words reach no
+    reader), and a command under the caps is checked as usual."""
+    cwd = str(hermetic_hook_project)
+    big = "{a,b}" * 9  # 512 words from one word
+    hit = guard._matches_dump_command(f"cat x{big}", cwd)
+    assert isinstance(hit, guard._BraceTooBig)
+    assert "brace expansion past the limit" in guard.reason(hit)
+    assert guard._matches_dump_command(f"echo x{big}", cwd) is None
+    assert guard._matches_dump_command(f"echo x{big} | xargs cat", cwd) is not None
+    assert guard._matches_dump_command("cat x{a,b}{a,b}", cwd) is None
+
+
+def test_any_stage_but_a_trailing_print_past_the_brace_caps_is_denied(hermetic_hook_project):
+    """A stage past the brace caps is denied whatever it runs, not only a
+    reader: its words cannot be checked. Control: a print or test command
+    that ends its pipeline keeps them, since they reach no reader."""
+    cwd = str(hermetic_hook_project)
+    big = "{a,b}" * 9
+    for command in (f"python x{big}", f"touch x{big}", f"git add x{big}"):
+        assert isinstance(guard._matches_dump_command(command, cwd), guard._BraceTooBig), command
+    assert guard._matches_dump_command(f"echo x{big}", cwd) is None
+    assert guard._matches_dump_command(f"test -e x{big}", cwd) is None
+
+
+def test_a_wrapper_before_git_keeps_its_message_prose(hermetic_hook_project):
+    """command, exec and builtin are wrappers for the heredoc prose rule too
+    (one table, hook_utils.WRAPPERS), so a git message behind one is text.
+    Control: the same heredoc fed to git as words is scanned."""
+    cwd = str(hermetic_hook_project)
+    body = "see private_vault/a.json for details"
+    for wrapper in ("command", "exec", "sudo -u root", "time -p"):
+        message = f"{wrapper} git commit -m \"$(cat <<'EOF'\n{body}\nEOF\n)\""
+        assert guard._matches_dump_command(message, cwd) is None, wrapper
+    assert guard._matches_dump_command(f"command git log $(cat <<'EOF'\n{body}\nEOF\n)", cwd)
+
+
+def test_a_brace_overflow_is_denied_through_the_hook_process(hermetic_hook_project):
+    payload = {"tool_name": "Bash", "tool_input": {"command": "cat x" + "{a,b}" * 9}, "cwd": str(hermetic_hook_project)}
+    output = hook_output(_run_hook(payload))
+    assert output["permissionDecision"] == "deny"
+    assert "brace expansion" in output["permissionDecisionReason"]
+
+
+# --- parser forms that hide a reader ------------------------------------------
+# Each pair is a command that reads the vault and the same command over src/
+# (the control: the deny comes from the vault path, not from the form).
+REGRESSIONS = [
+    # A command word that is only a substitution has no text of its own.
+    ("$(echo cat) private_vault/a", "$(echo cat) src/a"),
+    ("`echo cat` private_vault/a", "`echo cat` src/a"),
+    ('"$(echo cat)" private_vault/a', '"$(echo cat)" src/a'),
+    # ...and the same empty word inside $(( )) hid the inner reader.
+    ("echo $(( $(cat private_vault/a) ))", "echo $(( $(cat src/a) ))"),
+    ("echo $(( `cat private_vault/a` ))", "echo $(( `cat src/a` ))"),
+    ("echo $(( 1 + $(cat private_vault/a) ))", "echo $(( 1 + $(cat src/a) ))"),
+    # A comment inside a backtick body ends at the closing backtick.
+    ("echo `echo a #x`; cat private_vault/a", "echo `echo a #x`; cat src/a"),
+    # ${...} is read to its own brace, with its substitutions and operand.
+    ("echo ${X:-$(cat private_vault/a)}", "echo ${X:-$(cat src/a)}"),
+    ('echo "${X:-$(cat private_vault/a)}"', 'echo "${X:-$(cat src/a)}"'),
+    ('bash -c "${X:-cat private_vault/a}"', 'bash -c "${X:-cat src/a}"'),
+]
+
+OLDER_BYPASSES = [
+    ("cat ${X:-private_vault/a}", "cat ${X:-src/a}"),
+    ("cat ${X:+private_vault/a}", "cat ${X:+src/a}"),
+    # A shell runs its here-string.
+    ("bash <<< 'cat private_vault/a'", "bash <<< 'cat src/a'"),
+    ("sh <<<'cat private_vault/a'", "sh <<<'cat src/a'"),
+    # $'...' and $"..." are quotes; $'...' decodes its escapes.
+    ("cat $'private_vault/a'", "cat $'src/a'"),
+    ('cat $"private_vault/a"', 'cat $"src/a"'),
+    ("cat $'private_vaul\\x74/a'", "cat $'sr\\x63/a'"),
+    ("cat $'private_vaul\\164/a'", "cat $'sr\\143/a'"),
+    # The ) of a case pattern does not close $(...).
+    ("echo $(case x in x) cat private_vault/a;; esac)", "echo $(case x in x) cat src/a;; esac)"),
+    ("echo $(case x in (x) cat private_vault/a;; esac)", "echo $(case x in (x) cat src/a;; esac)"),
+    # An escaped backtick inside a backtick body nests a substitution.
+    ("echo `echo \\`cat private_vault/a\\``", "echo `echo \\`cat src/a\\``"),
+]
+
+
+@pytest.mark.parametrize("command", [deny for deny, _ in REGRESSIONS])
+def test_review_regressions_are_denied_again(hermetic_hook_project, command):
+    assert guard._matches_dump_command(command, str(hermetic_hook_project))
+
+
+@pytest.mark.parametrize("command", [allow for _, allow in REGRESSIONS])
+def test_review_regression_controls_are_allowed(hermetic_hook_project, command):
+    assert guard._matches_dump_command(command, str(hermetic_hook_project)) is None
+
+
+@pytest.mark.parametrize("command", [deny for deny, _ in OLDER_BYPASSES])
+def test_review_older_bypasses_are_denied(hermetic_hook_project, command):
+    assert guard._matches_dump_command(command, str(hermetic_hook_project))
+
+
+@pytest.mark.parametrize("command", [allow for _, allow in OLDER_BYPASSES])
+def test_review_older_bypass_controls_are_allowed(hermetic_hook_project, command):
+    assert guard._matches_dump_command(command, str(hermetic_hook_project)) is None
+
+
+def test_review_regressions_through_the_hook_process(hermetic_hook_project):
+    cwd = str(hermetic_hook_project)
+    for deny, allow in REGRESSIONS:
+        output = hook_output(_run_hook({"tool_name": "Bash", "tool_input": {"command": deny}, "cwd": cwd}))
+        assert output and output["permissionDecision"] == "deny", deny
+        assert _run_hook({"tool_name": "Bash", "tool_input": {"command": allow}, "cwd": cwd}).stdout.strip() == ""
+
+
+def test_a_match_is_never_an_empty_string(hermetic_hook_project):
+    """The deny was lost because the match was '' (falsy). Every form whose
+    command word has no text reports a non-empty match."""
+    cwd = str(hermetic_hook_project)
+    for command in ("$(echo cat) private_vault/a", '"" private_vault/a', "'' private_vault/a", "$X private_vault/a"):
+        hit = guard._matches_dump_command(command, cwd)
+        assert isinstance(hit, str) and hit, command
+    assert guard._matches_dump_command("$(echo cat) private_vault/a", cwd) == guard._COMPUTED
+    assert "computed at run time" in guard.reason(guard._COMPUTED)
+
+
+@pytest.fixture
+def sub_vault(hermetic_hook_project):
+    """A configured vault inside the project at sub/vault (PRIVATE_VAULT_PATH
+    relative), with a file and a sibling src/ under sub/."""
+    project = hermetic_hook_project
+    (project / ".claude").mkdir()
+    (project / "sub" / "vault").mkdir(parents=True)
+    (project / "sub" / "vault" / "f").write_text("{}", encoding="utf-8")
+    (project / "sub" / "src").mkdir()
+    (project / ".env").write_text("PRIVATE_VAULT_PATH=sub/vault\n", encoding="utf-8")
+    return project
+
+
+# (deny, allow) by location: no word holds the text "vault" except through
+# a path the configured vault resolves, so only the location rule decides.
+LOCATION_CASES = [
+    # Each reading of a command with a backslash keeps its own cd: the Bash
+    # reading's cd was applied a second time to the other reading's paths.
+    (r"cd sub; cat vault\f", r"cd sub; cat src\f"),
+    (r"cd sub; cat vault/f; echo a\b", r"cd sub; cat src/f; echo a\b"),
+    ("bash <<'EOF'\ncd sub\ncat vault\\f\nEOF\n", "bash <<'EOF'\ncd sub\ncat src\\f\nEOF\n"),
+    # A computed command word may be any reader, so its operands are paths.
+    ("$(echo cat) sub/vault/f", "$(echo cat) sub/src/f"),
+    ("$X sub/vault/f", "$X sub/src/f"),
+    ("$(echo sudo) $(echo cat) sub/vault/f", "$(echo sudo) $(echo cat) sub/src/f"),
+    ("bash <<< 'cat sub/vault/f'", "bash <<< 'cat sub/src/f'"),
+    ("cat ${X:-sub/vault/f}", "cat ${X:-sub/src/f}"),
+]
+
+
+@pytest.mark.parametrize("command", [deny for deny, _ in LOCATION_CASES])
+def test_review_location_cases_are_denied(sub_vault, command):
+    assert guard._matches_dump_command(command, str(sub_vault))
+
+
+@pytest.mark.parametrize("command", [allow for _, allow in LOCATION_CASES])
+def test_review_location_controls_are_allowed(sub_vault, command):
+    assert guard._matches_dump_command(command, str(sub_vault)) is None
+
+
+def test_the_cd_controls_still_deny_in_one_reading(sub_vault):
+    """Controls for the per-reading cd: the vault path spelled in one
+    reading only, and the plain cd, are denied as before."""
+    cwd = str(sub_vault)
+    for command in (r"cat sub\vault\f", "cd sub; cat vault/f", "cd sub && cat vault/f"):
+        assert guard._matches_dump_command(command, cwd), command
+
+
+def test_a_computed_directory_keeps_the_utility_name(sub_vault):
+    """Only a computed last component makes the command unknown: `$D/ls -R`
+    is still a recursive listing of an ancestor of the vault. Control: the
+    same listing of a directory beside it."""
+    cwd = str(sub_vault)
+    for command in ("$D/ls -R sub", "$(dirname x)/ls -R sub", "${D:-/bin}/ls -R sub"):
+        assert guard._matches_dump_command(command, cwd) == "ls", command
+    assert guard._matches_dump_command("$D/ls -R sub/src", cwd) is None
+
+
+def test_a_nested_shell_cd_target_is_a_base_of_the_whole_command(sub_vault):
+    """Paths are checked against every directory the command may run in, so
+    a nested shell's cd target counts for the outer read too. This is
+    accepted over-denial: Bash reads <project>/vault/f here. Control: a
+    nested cd beside the vault leaves the same read allowed, and the cd
+    inside the nested line is denied as before."""
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command("bash -c 'cd sub'; cat vault/f", cwd)
+    assert guard._matches_dump_command("bash -c 'cd sub/src'; cat vault/f", cwd) is None
+    assert guard._matches_dump_command("bash -c 'cd sub; cat vault/f'", cwd)
+
+
+def test_a_herestring_is_text_for_a_command_that_is_not_a_shell(hermetic_hook_project):
+    """Only a shell runs its here-string. Control: the same word fed to bash."""
+    cwd = str(hermetic_hook_project)
+    assert guard._matches_dump_command("python - <<< 'cat x private_vault'", cwd) is None
+    assert guard._matches_dump_command("bash <<< 'cat x private_vault'", cwd)
+
+
+def test_a_parameter_operand_is_printed_text_for_echo(hermetic_hook_project):
+    """echo only prints the default; its substitution still runs. Control:
+    a reader given the same default."""
+    cwd = str(hermetic_hook_project)
+    assert guard._matches_dump_command("echo ${X:-private_vault/a}", cwd) is None
+    assert guard._matches_dump_command("echo ${X:-$(cat private_vault/a)}", cwd)
+    assert guard._matches_dump_command("cat ${X:-private_vault/a}", cwd)
+
+
+def test_case_outside_a_substitution_keeps_its_commands(hermetic_hook_project):
+    """A case at the top level and in a $(...) both expose the command after
+    a pattern; esac closes it, so a later ) closes the substitution again."""
+    cwd = str(hermetic_hook_project)
+    assert guard._matches_dump_command("case x in x) cat private_vault/a;; esac", cwd)
+    assert guard._matches_dump_command("echo $(case x in x) echo a;; esac) $(cat private_vault/a)", cwd)
+    assert guard._matches_dump_command("echo $(case x in x) echo a;; esac) $(cat src/a)", cwd) is None
+
+
+# --- base directories: every directory the command may run in ---------------
+# Each pair is a vault read (by location: the configured vault sub/vault)
+# and the same command over sub/src, the control. Every one of these reads
+# the vault in Bash.
+BASE_CASES = [
+    # An `esac` read up to a ) ends its case, so the ) closes $(...).
+    ('echo "$(case x in x) echo a;; esac)"; cat sub/vault/f', 'echo "$(case x in x) echo a;; esac)"; cat sub/src/f'),
+    ('x="$(case x in x) echo a;; esac)" ; cat sub/vault/f', 'x="$(case x in x) echo a;; esac)" ; cat sub/src/f'),
+    # A nested read is checked against every base, not the last one.
+    ("cd sub/vault; bash <<'X'\ncat f\nX\ncd ..", "cd sub/src; bash <<'X'\ncat f\nX\ncd .."),
+    ("cd sub; bash <<EOF\ncat vault/f\nEOF\ncd ..", "cd sub; bash <<EOF\ncat src/f\nEOF\ncd .."),
+    ("cd sub; echo $(cat vault/f); cd ..", "cd sub; echo $(cat src/f); cd .."),
+    ("cd sub; bash -c 'cat vault/f'; cd ..", "cd sub; bash -c 'cat src/f'; cd .."),
+    ("cd sub; eval 'cat vault/f'; cd ..", "cd sub; eval 'cat src/f'; cd .."),
+    # A cd inside a substitution removes no base.
+    ("cd sub/vault; x=$(cd ..); cat f", "cd sub/src; x=$(cd ..); cat f"),
+    ("cd sub/vault; d=`cd ..`; cat f", "cd sub/src; d=`cd ..`; cat f"),
+    ("cd sub/vault; `cd ..`; cat f", "cd sub/src; `cd ..`; cat f"),
+    ("cd sub/vault; $(cd ..); cat f", "cd sub/src; $(cd ..); cat f"),
+    # A redirection target is not where cd goes.
+    ("cd sub/vault 2>/dev/null; cat f", "cd sub/src 2>/dev/null; cat f"),
+    ("cd sub/vault > out.txt; cat f", "cd sub/src > out.txt; cat f"),
+    # A cd in a subshell or a background job removes no base.
+    ("cd sub/vault; (cd ..); cat f", "cd sub/src; (cd ..); cat f"),
+    ("cd sub/vault; cd .. & cat f", "cd sub/src; cd .. & cat f"),
+    ("cd sub/vault && (cd .. ) && cat f", "cd sub/src && (cd .. ) && cat f"),
+    # popd returns to a directory this command already reached.
+    ("cd sub/vault; pushd ..; popd; cat f", "cd sub/src; pushd ..; popd; cat f"),
+    # A ${...} default holding a / is still a computed command word.
+    ("${X:-/bin/cat} sub/vault/f", "${X:-/bin/cat} sub/src/f"),
+    ('"${X:-/bin/cat}" sub/vault/f', '"${X:-/bin/cat}" sub/src/f'),
+    ("${X:-/bin/ls} sub/vault", "${X:-/bin/ls} sub/src"),
+    # Every combination of cd targets: a skipped cd, several, a function
+    # called after a later cd.
+    ("cd sub; (cd ..); cd vault; cat f", "cd sub; (cd ..); cd src; cat f"),
+    ("cd sub/src; (cd /); cd ..; (cd /); cd vault; cat f", "cd sub/src; (cd /); cd ..; (cd /); cd src; cat f"),
+    ("g() { cd vault; }; cd sub; g; cat f", "g() { cd src; }; cd sub; g; cat f"),
+    # ~+ is the working directory: resolved against every base, like ./.
+    ("cat ~+/sub/vault/f", "cat ~+/sub/src/f"),
+    ("cat ~+0/sub/vault/f", "cat ~+0/sub/src/f"),
+    ("cat ~0/sub/vault/f", "cat ~0/sub/src/f"),
+    ("cd ~+/sub/vault; cat f", "cd ~+/sub/src; cat f"),
+    ("cd ~+/sub; cat vault/f", "cd ~+/sub; cat src/f"),
+    # A wrapper's value flag is skipped with its value; one that runs the
+    # command in a directory adds that directory as a base.
+    ("sudo -D /tmp cat sub/vault/f", "sudo -D /tmp cat sub/src/f"),
+    ("time -f %e cat sub/vault/f", "time -f %e cat sub/src/f"),
+    ("time -o /tmp/x cat sub/vault/f", "time -o /tmp/x cat sub/src/f"),
+    ("/usr/bin/time -f %e cat sub/vault/f", "/usr/bin/time -f %e cat sub/src/f"),
+    ("exec -a name cat sub/vault/f", "exec -a name cat sub/src/f"),
+    ("sudo -D sub/vault cat f", "sudo -D sub/src cat f"),
+    ("sudo --chdir=sub/vault cat f", "sudo --chdir=sub/src cat f"),
+    ("sudo -Dsub/vault cat f", "sudo -Dsub/src cat f"),
+    ("env -C sub/vault cat f", "env -C sub/src cat f"),
+    ("env --chdir sub/vault ls", "env --chdir sub/src ls"),
+    # Ten absolute cd targets are ten bases, each a start of its own.
+    (
+        "cd /x0; cd /x1; cd /x2; cd /x3; cd /x4; cd /x5; cd /x6; cd /x7; cd /x8; cd /x9; cd sub; cat vault/f",
+        "cd /x0; cd /x1; cd /x2; cd /x3; cd /x4; cd /x5; cd /x6; cd /x7; cd /x8; cd /x9; cd sub; cat src/f",
+    ),
+    # The words xargs gives a shell are operands of that shell's readers.
+    ("echo sub/vault/f | xargs -I{} sh -c 'cat {}'", "echo sub/src/f | xargs -I{} sh -c 'cat {}'"),
+    ("echo sub/vault/f | xargs sh -c 'cat \"$1\"' _", "echo sub/src/f | xargs sh -c 'cat \"$1\"' _"),
+    ("echo sub/vault/f | xargs --replace=@ sh -c 'cat @'", "echo sub/src/f | xargs --replace=@ sh -c 'cat @'"),
+]
+
+
+@pytest.mark.parametrize("command", [deny for deny, _ in BASE_CASES])
+def test_a_read_is_checked_against_every_base(sub_vault, command):
+    assert guard._matches_dump_command(command, str(sub_vault))
+
+
+@pytest.mark.parametrize("command", [allow for _, allow in BASE_CASES])
+def test_the_same_read_beside_the_vault_is_allowed(sub_vault, command):
+    assert guard._matches_dump_command(command, str(sub_vault)) is None
+
+
+def test_an_esac_ends_its_case_before_the_closing_paren(hermetic_hook_project):
+    """The same rule by name, and with no false nesting deny: nine closed
+    cases in a row nest nothing. Control: the same nine with a read after
+    them are denied."""
+    cwd = str(hermetic_hook_project)
+    assert guard._matches_dump_command('echo "$(case x in x) :;; esac) b"; cat private_vault/f', cwd)
+    assert guard._matches_dump_command('echo "$(case x in x) :;; esac) b"; cat src/f', cwd) is None
+    nine = "$(case x in x) :;; esac)" * 9
+    assert guard._matches_dump_command(f"echo {nine}", cwd) is None
+    assert guard._matches_dump_command(f"echo {nine}; cat private_vault/a", cwd)
+
+
+# A cd target known only at run time leaves the working directory unknown:
+# every read or listing with a relative path in the command is denied.
+UNKNOWN_CWD = [
+    "cd $X && cat f",
+    'cd "$X" && cat sub/src/f',
+    "cd $(git rev-parse --show-toplevel) && ls src",
+    "cd `pwd` && cat f",
+    "cd ${D:-sub} && cat f",
+    "cd sub/src $(true); cat f",
+    "cd - && cat f",
+    "cd sub/src; cd ..; cd -; cat f",
+    "popd && cat f",
+    "pushd && cat f",
+    "pushd +1 && cat f",
+    "cd $X && grep -r KEY sub/src",
+    "cd $X && rg KEY",
+    "cd $X && ls",
+    "cat f; cd $X",
+    "bash -c 'cd $X'; cat f",
+    # ~- is the previous directory and ~N a directory stack entry.
+    "cd ~-; cat vault/f",
+    "cd ~-; ls",
+    "cat ~-/vault/f",
+    "cd ~1; cat f",
+    "cat ~+1/f",
+    "cd $X; cat ~+/f",
+    # xargs fills in its replace string; a wrapper's directory can be unknown.
+    "echo x | xargs -I{} sh -c 'cd {}; cat f'",
+    "echo sub | xargs -I{} sh -c 'cd {}/vault && cat f'",
+    "echo x | xargs -I% bash -c 'cd %; ls'",
+    'sudo -D "$X" cat f',
+    # A relative path operand, input redirection or pattern file is a read.
+    "cd $X && tail -n 20 a",
+    "cd $X && find src -name foo",
+    "cd $X && cat < a",
+    "cd $X && Get-Content -Tail 5 a",
+    "cd $X && sls foo a",
+]
+
+
+@pytest.mark.parametrize("command", UNKNOWN_CWD)
+def test_an_unknown_cd_target_denies_a_relative_read(sub_vault, command):
+    hit = guard._matches_dump_command(command, str(sub_vault))
+    assert isinstance(hit, guard._UnknownDir), command
+    assert "cannot resolve the working directory" in guard.reason(hit)
+
+
+def test_an_unknown_cd_target_leaves_absolute_paths_checked(sub_vault):
+    """Control for UNKNOWN_CWD: an absolute path does not depend on the
+    working directory, so it is checked as usual, allowed beside the vault
+    and denied inside it. A command with no read, and a popd this command
+    pushed for, leave nothing unknown."""
+    cwd = str(sub_vault)
+    root = sub_vault.as_posix()
+    for command in (
+        f"cd $X && cat {root}/sub/src/f",
+        f"cd $X && grep -r KEY {root}/sub/src",
+        f"cd $X && ls {root}/sub/src",
+        f"cd sub/src $(true); cat {root}/sub/src/f",
+        f"bash -c 'cd $X'; cat {root}/sub/src/f",
+        "cd $X; echo hi",
+        "cd $(git rev-parse --show-toplevel) && git status",
+        "pushd sub/src && cat f && popd",
+        f"cd ~-; cat {root}/sub/src/f",
+        f"echo x | xargs -I{{}} sh -c 'cat {root}/sub/src/f'",
+        f'sudo -D "$X" cat {root}/sub/src/f',
+        "cat ~/notes.txt",
+    ):
+        assert guard._matches_dump_command(command, cwd) is None, command
+    assert guard._matches_dump_command(f"cd $X && cat {root}/sub/vault/f", cwd) == "cat"
+
+
+def test_an_unknown_cd_target_counts_only_real_path_operands(sub_vault):
+    """After an unknown cd, a flag value, a number, a search pattern or an
+    output redirection is not a path the command reads, so an all-absolute
+    command is checked as usual. Control: the same commands with one
+    relative operand, pattern file or input redirection are denied."""
+    cwd = str(sub_vault)
+    root = sub_vault.as_posix()
+    for command in (
+        f"cd $X && tail -n 20 {root}/sub/src/f",
+        f"cd $X && head -c 100 {root}/sub/src/f",
+        f"cd $X && xxd -l 64 {root}/sub/src/f",
+        f"cd $X && od -N 16 {root}/sub/src/f",
+        f"cd $X && find {root}/sub/src -name foo",
+        f"cd $X && grep -rn foo --include=*.py {root}/sub/src",
+        f"cd $X && rg -n foo -g '*.py' {root}/sub/src",
+        f"cd $X && cat {root}/sub/src/f > out.txt",
+        f"cd $X && ls {root}/sub/src > out.txt",
+        f"cd $X && cat < {root}/sub/src/f",
+        f"cd $X && grep -f {root}/sub/src/pats {root}/sub/src/f",
+        f"cd $X && Get-Content -Tail 5 {root}/sub/src/f",
+        f"cd $X && sls -Pattern foo -Path {root}/sub/src/f",
+    ):
+        assert guard._matches_dump_command(command, cwd) is None, command
+    for command in (
+        f"cd $X && tail -n 20 {root}/sub/src/f g",
+        f"cd $X && find {root}/sub/src g -name foo",
+        f"cd $X && grep -f pats.txt {root}/sub/src/f",
+        f"cd $X && grep -fpats.txt {root}/sub/src/f",
+        f"cd $X && cat < g",
+        f"cd $X && Get-Content -Path g",
+    ):
+        assert isinstance(guard._matches_dump_command(command, cwd), guard._UnknownDir), command
+
+
+def test_a_plain_vault_read_is_reported_first(sub_vault):
+    """A vault read found from the cwd or from another base is reported as
+    such, before the unknown-cwd and the base-cap reasons. Control: with
+    the read beside the vault, the command still gets those reasons."""
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command("cat sub/vault/f; cd a; cd b; cd c; cd d; cd e", cwd) == "cat"
+    assert guard._matches_dump_command("cd $X; cat sub/vault/f", cwd) == "cat"
+    # src does not exist, so grep searches the cwd, an ancestor of the vault.
+    assert guard._matches_dump_command("cd $X && grep -r KEY src", cwd) == "grep"
+    assert guard._matches_dump_command("cd $X && grep -r KEY", cwd) == "grep"
+    assert guard._matches_dump_command("cd $X; cd sub; cat vault/f", cwd) == "cat"
+    assert isinstance(guard._matches_dump_command("cat sub/src/f; cd a; cd b; cd c; cd d; cd e", cwd), guard._DirsTooMany)
+    assert isinstance(guard._matches_dump_command("cd $X; cat sub/src/f", cwd), guard._UnknownDir)
+
+
+def test_past_the_base_caps_the_command_is_denied(sub_vault):
+    """Every combination of cd targets is resolved within the caps; past
+    them the command is denied, never allowed. Five chained relative cds
+    reach more than MAX_BASES directories. Control: four are resolved, so
+    a read beside the vault is allowed and a read the fourth cd leads into
+    the vault is denied by location; the same five need no base for an
+    absolute read or for a command with no read."""
+    cwd = str(sub_vault)
+    root = sub_vault.as_posix()
+    hit = guard._matches_dump_command("cd a; cd b; cd c; cd d; cd e; cat f", cwd)
+    assert isinstance(hit, guard._DirsTooMany)
+    assert f"over {guard.MAX_BASES} directories" in guard.reason(hit)
+    assert guard._matches_dump_command("cd a; cd b; cd c; cd d; cat f", cwd) is None
+    assert guard._matches_dump_command("cd a; cd b; cd c; cd ../../../sub; cat vault/f", cwd) == "cat"
+    assert guard._matches_dump_command(f"cd a; cd b; cd c; cd d; cd e; cat {root}/sub/src/f", cwd) is None
+    assert guard._matches_dump_command("cd a; cd b; cd c; cd d; cd e; echo hi", cwd) is None
+
+
+def test_past_the_check_cost_the_command_is_denied(sub_vault, monkeypatch):
+    """Each path check against a base other than the cwd costs one unit plus
+    one per component of a path not resolved before; past MAX_BASE_COST
+    (lowered here to five checks) the command is denied. Control: the same
+    paths with no cd are checked against the cwd alone, and three checks
+    are under the budget."""
+    cwd = str(sub_vault)
+    per_check = 1 + len(PurePath(cwd, "sub", "src", "p0").parts)
+    monkeypatch.setattr(guard, "MAX_BASE_COST", 5 * per_check)
+    paths = " ".join(f"p{k}" for k in range(9))
+    assert isinstance(guard._matches_dump_command(f"cd sub/src; cat {paths}", cwd), guard._DirsTooMany)
+    assert guard._matches_dump_command(f"cat {paths}", cwd) is None
+    assert guard._matches_dump_command("cd sub/src; cat p0 p1 p2", cwd) is None
+
+
+def test_a_deep_base_costs_more_than_a_shallow_one(sub_vault):
+    """realpath walks every component, so a check against a 255-deep base
+    costs about 255 times one against the cwd's child; the real budget
+    stops such a chain quickly. Control: a 20-deep chain with the same reads
+    is checked and allowed."""
+    cwd = str(sub_vault)
+    start = time.perf_counter()
+    hit = guard._matches_dump_command("cd a;" * 255 + " cat x y z w", cwd)
+    elapsed = time.perf_counter() - start
+    assert isinstance(hit, guard._DirsTooMany)
+    assert elapsed < 3.0, f"took {elapsed:.2f} s"
+    assert guard._matches_dump_command("cd a;" * 20 + " cat x y z w", cwd) is None
+
+
+def test_base_directory_denies_through_the_hook_process(sub_vault):
+    """Each new deny reason reaches the harness. Control: the same command
+    beside the vault prints nothing."""
+    cwd = str(sub_vault)
+
+    def decide(command):
+        return hook_output(_run_hook({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd}))
+
+    assert decide("cd sub/vault; x=$(cd ..); cat f")["permissionDecision"] == "deny"
+    assert "cannot resolve the working directory" in decide("cd $X && cat f")["permissionDecisionReason"]
+    assert "changes directory in more ways" in decide("cd a; cd b; cd c; cd d; cd e; cat f")["permissionDecisionReason"]
+    assert decide("cd sub/src; x=$(cd ..); cat f") is None
+
+
+# A search root comes from the stage's own words: a ${...} default and the
+# words a substitution prints are never the pattern or a missing root, and a
+# redirection target or its file descriptor (2>) is not a root or a
+# listing's operand. (allowed, denied) with the in-repo vault: the project
+# root, also the cwd, is its ancestor.
+OWN_ROOTS = [
+    ('grep -rn "${PAT:-TODO}" src', 'grep -rn "${PAT:-TODO}"'),
+    ("grep -r ${X:-a} src", "grep -r ${X:-a}"),
+    ('grep -rn "$(echo x)" src', 'grep -rn "$(echo x)" .'),
+    ("grep -rn foo src 2>/dev/null", "grep -rn foo . 2>/dev/null"),
+    ("grep -rn foo src > out.txt", "grep -rn foo > out.txt"),
+    ("grep -rn foo src 2>&1 | head", "grep -rn foo 2>&1 | head"),
+    ("cd src && ls 2>/dev/null", "cd private_vault && ls 2>/dev/null"),
+    ("cd src && ls > out.txt", "cd private_vault && ls > out.txt"),
+]
+
+
+@pytest.mark.parametrize("allowed, denied", OWN_ROOTS)
+def test_a_search_root_comes_from_the_stages_own_words(in_repo_vault_project, allowed, denied):
+    cwd = str(in_repo_vault_project)
+    assert guard._matches_dump_command(allowed, cwd) is None
+    assert guard._matches_dump_command(denied, cwd)
+
+
+def test_a_printed_root_is_still_a_root(in_repo_vault_project):
+    """`$(echo ..)` from src/ walks the project root, an ancestor of the
+    vault. Control: `$(echo .)` walks src/ only."""
+    cwd = str(in_repo_vault_project / "src")
+    for command in ("grep -r KEY $(echo ..)", "find $(echo ..) -name x"):
+        assert guard._matches_dump_command(command, cwd), command
+    for command in ("grep -r KEY $(echo .)", "find $(echo .) -name x"):
+        assert guard._matches_dump_command(command, cwd) is None, command
+
+
+def test_digits_before_a_redirection_are_its_file_descriptor():
+    """`2>/dev/null` gives the stage no word `2`. Control: with a space
+    before the `>`, Bash passes 2 as an argument."""
+
+    def words(command):
+        return [t.text for t in guard.parse_shell(command).tokens if hasattr(t, "parts")]
+
+    assert words("grep -rn foo src 2>/dev/null") == ["grep", "-rn", "foo", "src", "/dev/null"]
+    assert words("cat f 1>&2") == ["cat", "f", "2"]
+    assert words("echo 2 >x") == ["echo", "2", "x"]
+
+
+# A shell given a script file reads its here-string as the script's input.
+# (allowed, denied): the same here-string read as commands.
+HERESTRING_SCRIPT = [
+    ('bash install.sh <<< "cat sub/vault/f"', 'bash <<< "cat sub/vault/f"'),
+    ('bash -x install.sh <<< "cat sub/vault/f"', 'bash -x <<< "cat sub/vault/f"'),
+    ('bash -o pipefail install.sh <<< "cat sub/vault/f"', 'bash -s <<< "cat sub/vault/f"'),
+    ('bash -- install.sh <<< "cat sub/vault/f"', "bash -c 'bash' <<< \"cat sub/vault/f\""),
+    ('sh install.sh <<< "cat sub/vault/f"', 'bash $(echo) <<< "cat sub/vault/f"'),
+]
+
+
+@pytest.mark.parametrize("allowed, denied", HERESTRING_SCRIPT)
+def test_a_herestring_is_input_for_a_script_file(sub_vault, allowed, denied):
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command(allowed, cwd) is None
+    assert guard._matches_dump_command(denied, cwd)

@@ -306,8 +306,8 @@ def test_hook_process_checks_a_heredoc_flood_in_time(guard, name, hermetic_hook_
 
 # Brace and backslash floods: a long word whose braces expand to the per-word
 # cap, typed or printed by a substitution, with a backslash elsewhere so the
-# command is read both ways. Under MAX_COMMAND_CHARS these took 2.5-3.7 s
-# when brace expansion rescanned every character of the word on each step.
+# command is read both ways. Brace expansion has to finish them in time
+# without rescanning the word on each step.
 _PAD = "x" * 16300
 _BRACE_FLOODS = {
     "typed": "cat a\\b " + _PAD + "{a,b}" * 8,
@@ -349,14 +349,20 @@ def test_a_brace_flood_is_expanded_to_its_last_word_within_the_bound(in_repo_vau
 
 
 # cd floods: secret_dump_guard finds the directories a command may run in
-# once, and caps them (MAX_BASES, MAX_BASE_STEPS, MAX_BASE_CHECKS). The
-# per-reading flood took 39-46 s when every cd moved one tracked base and
-# the pipelines after it were resolved again.
+# once, caps them (MAX_BASES, MAX_BASE_STEPS) and charges each path check
+# against them by the components it resolves (MAX_BASE_COST). The deep
+# chains are just under the directory cap, where each check walks a long
+# path: the cost budget, not the count, has to stop them in time.
 _CD_FLOODS = {
     "per-reading": "cd sub\\x; cat a; " * 900,
     "distinct-chain": "".join(f"cd d{k}; " for k in range(1500)) + "cat a",
     "up-and-down": "cd ..; cd a; " * 1200 + "cat f",
     "one-cd-many-paths": "cd a; cat " + " ".join(f"p{k}" for k in range(2700)),
+    "deep-chain-few-paths": "cd a;" * 255 + " cat x y z w",
+    "deep-chain-one-path": "cd a;" * 255 + " cat x",
+    "four-cds-many-roots": "cd a; cd b; cd c; cd d; find " + "x " * 8000,
+    "four-cds-distinct-roots": "cd a; cd b; cd c; cd d; grep -r K " + " ".join(f"r{k}" for k in range(2500)),
+    "absolute-chain": "".join(f"cd /x{k}; " for k in range(200)) + "cat a b c",
 }
 
 
@@ -389,6 +395,23 @@ def test_a_cd_flood_is_denied_by_the_base_caps_in_time(in_repo_vault_project):
         assert elapsed < 3.0, f"took {elapsed:.2f} s"
         if denied:
             assert out is not None and "changes directory in more ways" in out["permissionDecisionReason"]
+        else:
+            assert out is None
+
+
+def test_a_deep_cd_chain_is_stopped_by_the_cost_budget_in_time(in_repo_vault_project):
+    """Control for the deep-chain floods: the 255-deep chain is under the
+    directory cap and is denied by the cost budget, in time; the same reads
+    after a 20-deep chain are checked and allowed."""
+    for depth, denied in ((255, True), (20, False)):
+        command = "cd a;" * depth + " cat x y z w"
+        payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
+        start = time.perf_counter()
+        out = hook_output(run_hook("secret_dump_guard.py", payload, cwd=in_repo_vault_project))
+        elapsed = time.perf_counter() - start
+        assert elapsed < 3.0, f"took {elapsed:.2f} s"
+        if denied:
+            assert out is not None and "costing over" in out["permissionDecisionReason"]
         else:
             assert out is None
 

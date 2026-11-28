@@ -67,6 +67,10 @@ def absolute_path(path: str, base: str) -> str:
     every call and never resolve a path."""
     # \\?\C:\x and \\.\C:\x, matched after backslashes become slashes.
     s = re.sub(r"^//[?.]/", "", path.replace("\\", "/"))
+    # ~+ (and ~+0, ~0) is $PWD: `base` itself. ~- and the other directory
+    # stack forms cannot be known here (secret_dump_guard treats them as an
+    # unknown directory).
+    s = re.sub(r"^~(?:\+0*|0+)(?=/|$)", ".", s)
     s = os.path.expanduser(s)
     # Git Bash /c/x and WSL /mnt/c/x.
     m = re.match(r"^/(?:mnt/)?([a-zA-Z])(?=/|$)", s) if os.name == "nt" else None
@@ -1053,12 +1057,13 @@ def parse_shell(command: str, flavor: str = "bash", depth: int = 0, backslash_li
 class Stage:
     """One pipe stage: its words, redirection targets and heredocs.
     `herestrings`: the redirection targets that are here-strings (<<< w),
-    text the command reads on stdin."""
+    text the command reads on stdin. `inputs`: the targets of `<` and `<>`,
+    files the command reads."""
 
-    __slots__ = ("words", "redirs", "heredocs", "herestrings")
+    __slots__ = ("words", "redirs", "heredocs", "herestrings", "inputs")
 
     def __init__(self):
-        self.words, self.redirs, self.heredocs, self.herestrings = [], [], [], []
+        self.words, self.redirs, self.heredocs, self.herestrings, self.inputs = [], [], [], [], []
 
 
 def pipelines(script: Script) -> list:
@@ -1068,7 +1073,7 @@ def pipelines(script: Script) -> list:
     out = [[Stage()]]
     pipeline = out[0]
     stage = pipeline[0]
-    redirect = herestring = False
+    redirect = herestring = reads = False
 
     def begin():
         nonlocal pipeline, stage
@@ -1083,15 +1088,17 @@ def pipelines(script: Script) -> list:
             (stage.redirs if redirect else stage.words).append(token)
             if herestring:
                 stage.herestrings.append(token)
-            redirect = herestring = False
+            if reads:
+                stage.inputs.append(token)
+            redirect = herestring = reads = False
         elif token in ("|", "|&"):
             stage = Stage()
             pipeline.append(stage)
         elif any(c in token for c in ";(){}") or token in ("&&", "||", "&"):
             begin()
-            redirect = herestring = False
+            redirect = herestring = reads = False
         elif "<" in token or ">" in token:
-            redirect, herestring = True, token == "<<<"
+            redirect, herestring, reads = True, token == "<<<", token in ("<", "<>")
     return [p for p in ([st for st in p if st.words or st.redirs or st.heredocs] for p in out) if p]
 
 
@@ -1280,29 +1287,39 @@ def output_words(script: Script, level: int, literal=frozenset(), budget=None) -
 # Heredoc bodies no command runs
 # ---------------------------------------------------------------------------
 
-# Words that can open a stage before the command it runs, and the wrappers
-# that run the next word, with the flags of each that take a value.
+# Words that can open a stage before the command it runs.
 _START_KEYWORDS = frozenset({"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!"})
-_START_WRAPPERS = {
-    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-U", "-r", "-t"}),
-    "env": frozenset({"-u", "-C", "-S"}),
-    "time": frozenset({"-f", "-o"}),
-    "nice": frozenset({"-n"}),
+# The wrappers that run the next word as the command, with the flags of each
+# that take a value (GNU and sudo 1.9 options). One table for command_start
+# and secret_dump_guard._core.
+WRAPPERS = {
+    "sudo": frozenset({
+        "-a", "-C", "-c", "-D", "-g", "-h", "-p", "-R", "-r", "-T", "-t", "-U", "-u",
+        "--auth-type", "--chdir", "--chroot", "--close-from", "--command-timeout", "--group",
+        "--host", "--login-class", "--other-user", "--prompt", "--role", "--type", "--user",
+    }),
+    "env": frozenset({"-C", "-S", "-u", "--chdir", "--split-string", "--unset"}),
+    "time": frozenset({"-f", "-o", "--format", "--output"}),
+    "nice": frozenset({"-n", "--adjustment"}),
     "nohup": frozenset(),
+    "command": frozenset(),
+    "exec": frozenset({"-a"}),
+    "builtin": frozenset(),
 }
+# The wrapper flags whose value is the directory the command runs in.
+CHDIR_FLAGS = {"sudo": ("-D", "--chdir"), "env": ("-C", "--chdir")}
 
 
 def command_start(words: list) -> int:
     """The index in `words` (texts of one stage) of the command the stage
-    runs: keywords, VAR=value and wrappers skipped (the installer's list;
-    secret_dump_guard._core adds command/exec/builtin)."""
+    runs: keywords, VAR=value and WRAPPERS skipped."""
     i = 0
     while i < len(words):
         word = words[i]
         if word in _START_KEYWORDS or _ASSIGNMENT_WORD.match(word):
             i += 1
             continue
-        value_flags = _START_WRAPPERS.get(command_name(word))
+        value_flags = WRAPPERS.get(command_name(word))
         if value_flags is None:
             break
         i += 1

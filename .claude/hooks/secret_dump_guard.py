@@ -26,9 +26,12 @@ Command forms walked. The command is parsed by hook_utils.parse_shell (the
 ember-2-installer parser, Bash flavor) into pipe stages, Bash brace
 expansion is applied to every word, and every stage is reduced to its
 effective command before any rule runs:
-  - leading `NAME=value` words, `sudo`, `env`, `time`, `nice`, `nohup`,
-    `command`, `exec`, `builtin` and shell keywords (`if then do { !` ...)
-    are skipped;
+  - leading `NAME=value` words, the wrappers of hook_utils.WRAPPERS
+    (`sudo`, `env`, `time`, `nice`, `nohup`, `command`, `exec`, `builtin`,
+    with the flags of each that take a value: `sudo -D dir`, `time -f fmt`)
+    and shell keywords (`if then do { !` ...) are skipped. A wrapper that
+    runs the command in a directory (`sudo -D dir`, `env -C dir`) adds it
+    as a base directory, as a cd does;
   - a command word computed at run time (`$(echo cat)`, a backtick, `$X`,
     `${X:-cat}`, `${X:-/bin/cat}`) may be any command: it is skipped as a
     wrapper would be,
@@ -101,14 +104,24 @@ applying some of its cd, pushd and Set-Location targets (from any
 reading, nested command line, substitution or subshell), each at most as
 often as it appears, in any order. Nothing removes one, so a cd in a
 subshell, a substitution or a background job, `cd -` and popd hide no
-read, and a read before a cd is checked against its target too. A target
-known only at run time (`cd $X`, `cd $(...)`, `cd -`, a bare pushd, a
-popd past the directories the command pushed) leaves the working directory
-unknown: a read or listing in the command that takes a relative path, a
-listing of the cwd included, is denied, and an absolute path is checked as
-usual. Past MAX_BASES directories, MAX_BASE_STEPS cd moves tried, or
-MAX_BASE_CHECKS path checks against directories other than the cwd, the
-command is denied with a reason that names the limits.
+read, and a read before a cd is checked against its target too. `~+` is
+the working directory, so `~+/x` is resolved against every base like
+`./x`. A target known only at run time (`cd $X`, `cd $(...)`, an xargs
+replace string, `cd -`, `cd ~-`, a directory stack entry, a bare pushd, a
+popd past the directories the command pushed) leaves the working
+directory unknown, as does a path under `~-` or a stack entry: a read or
+listing in the command that takes a relative path (an operand, a listing
+of the cwd, a root; not a flag value, a search pattern or an output
+redirection) is denied, and an absolute path is checked as usual. Past
+MAX_BASES directories, MAX_BASE_STEPS cd moves tried, or MAX_BASE_COST
+units of path checks against directories other than the cwd (a check
+costs one unit plus one per component of a path not resolved before),
+the command is denied with a reason that names the limits. A plain vault
+read is reported as such first: from the cwd, then from the other bases,
+before the unknown-directory and the cap reasons.
+xargs. The words xargs gives a command line it runs (`xargs sh -c 'cat
+{}'`) are operands of that line's readers, so the stages that feed it are
+checked as a reader's.
 
 .env is NOT handled here. env_guard.py owns .env for every tool (Read,
 Grep, Glob, Bash, PowerShell) and denies any command that names a .env
@@ -150,11 +163,13 @@ import shlex
 
 # Same directory; Python puts it on sys.path when this file runs as a script.
 from hook_utils import (
+    CHDIR_FLAGS,
     MAX_BRACE_STAGE,
     MAX_BRACE_STEPS,
     MAX_BRACE_WORDS,
     MAX_DEPTH,
     MAX_LIVE_BRACES,
+    WRAPPERS,
     BraceOverflow,
     NestingLimit,
     absolute_path,
@@ -217,16 +232,22 @@ _PUSHD = frozenset({"pushd", "push-location"})
 _POPD = frozenset({"popd", "pop-location"})
 # A pushd/popd stack index (+1, -2).
 _STACK_INDEX = re.compile(r"[+-][0-9]+")
-# A path that names the same place from any directory: /x, \x, ~, C:/x
-# (C:x is relative to that drive's current directory).
-_ABSOLUTE = re.compile(r"[/\\~]|[A-Za-z]:[/\\]")
+# A path that names the same place from any directory: /x, \x, ~, ~user,
+# C:/x. Not C:x (relative to that drive's current directory), and not ~+
+# ($PWD), ~- ($OLDPWD) or ~N, ~+N, ~-N (directory stack entries).
+_ABSOLUTE = re.compile(r"[/\\]|~(?![-+0-9])|[A-Za-z]:[/\\]")
+# The tilde forms of a directory the check cannot know: ~- and the stack
+# entries other than ~+0 / ~0, which hook_utils.absolute_path resolves.
+_TILDE_UNKNOWN = re.compile(r"~(?:-[0-9]*|\+?0*[1-9][0-9]*)(?=[/\\]|$)")
 
 # The directories one command may run in (_bases). Past any of these caps
-# the command is denied: path checks multiply by the directories, and each
-# resolution can cost up to a millisecond (realpath).
+# the command is denied: path checks multiply by the directories.
 MAX_BASES = 256  # directories found
 MAX_BASE_STEPS = 16384  # cd moves tried while finding them
-MAX_BASE_CHECKS = 1024  # path resolutions against directories other than the cwd
+# Path checks against directories other than the cwd: each costs one unit,
+# and resolving a path not seen before one unit more per path component
+# (realpath walks them; a 255-deep path takes milliseconds).
+MAX_BASE_COST = 16384
 
 # Commands that print or test their operands without reading them: only a
 # redirection target on such a stage can name a vault.
@@ -234,25 +255,39 @@ _REDIRECT_ONLY = frozenset({
     "echo", "printf", "test", "[", "[[", "test-path", "write-output", "write-host", "mkdir",
 })
 
-# Words skipped in command position. Wrappers map to the flags that take a
-# value; keywords open a block and run nothing themselves.
-_WRAPPERS = {
-    "time": frozenset(),
-    "nohup": frozenset(),
-    "command": frozenset(),
-    "exec": frozenset(),
-    "builtin": frozenset(),
-    "nice": frozenset({"-n"}),
-    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-r", "-t", "-T", "-U"}),
-    "env": frozenset({"-u", "-C", "-S"}),
-}
+# Words skipped in command position: the wrappers of hook_utils.WRAPPERS
+# (with their value flags), and keywords, which open a block and run
+# nothing themselves.
 _KEYWORDS = frozenset({"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "{", "}", "!"})
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
-_XARGS_VALUE = frozenset({"-n", "-P", "-I", "-L", "-s", "-d", "-E", "-a"})
+_XARGS_VALUE = frozenset({"-n", "-P", "-I", "-J", "-L", "-s", "-d", "-E", "-a"})
+# The word an xargs-run shell gets for its replace string (`xargs -I{} sh -c
+# 'cd {}'`): a value known only at run time (_run_time).
+_XARGS_INPUT = "$__xargs_input"
+
+# Value flags of the whole-file readers, so that a number or a format after
+# one is not taken for a path the stage reads (`tail -n 20 x`).
+_DUMP_VALUE = {
+    "head": frozenset({"-n", "-c", "--lines", "--bytes"}),
+    "tail": frozenset({"-n", "-c", "-s", "--lines", "--bytes", "--sleep-interval", "--pid", "--max-unchanged-stats"}),
+    "xxd": frozenset({"-c", "-g", "-l", "-n", "-o", "-s", "--cols", "--groupsize", "--len", "--name", "--seek"}),
+    "od": frozenset({"-A", "-j", "-N", "-S", "-t", "-w", "--address-radix", "--skip-bytes", "--read-bytes", "--strings", "--format", "--width"}),
+    "hexdump": frozenset({"-e", "-f", "-n", "-s", "--format", "--format-file", "--length", "--skip"}),
+    "strings": frozenset({"-e", "-n", "-T", "-t", "--bytes", "--encoding", "--radix", "--target"}),
+}
+# Get-Content parameters whose value is not a path, as (name, shortest
+# abbreviation); -Path and -LiteralPath values are paths.
+_GC_VALUES = (
+    ("totalcount", 2), ("tail", 2), ("head", 1), ("first", 3), ("last", 2), ("readcount", 3),
+    ("encoding", 2), ("delimiter", 3), ("stream", 2), ("filter", 3), ("include", 1), ("exclude", 2),
+)
 
 # Nested command lines (see _nested).
 _POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish", "csh", "tcsh"})
 _PS_SHELLS = frozenset({"pwsh", "powershell"})
+# Commands that run a command line (_nested): one that xargs runs may read
+# the words xargs gives it.
+_LINE_RUNNERS = _POSIX_SHELLS | _PS_SHELLS | {"cmd", "wsl"}
 # pwsh/powershell flags that take the next word as a value.
 _PS_SHELL_VALUE = frozenset({
     "executionpolicy", "ep", "windowstyle", "w", "outputformat", "o", "inputformat", "in",
@@ -279,7 +314,7 @@ _COMPUTED = "a command computed at run time"
 
 class _DirsTooMany(str):
     """The match reported when the directories a command may run in are past
-    MAX_BASES, MAX_BASE_STEPS or MAX_BASE_CHECKS. A type of its own, as
+    MAX_BASES, MAX_BASE_STEPS or MAX_BASE_COST. A type of its own, as
     _NestedTooDeep."""
 
 
@@ -346,6 +381,20 @@ class _Token(str):
 
 class _Redir(_Token):
     """A word that is the target of a redirection (`> x`, `< x`)."""
+
+
+class _Input(_Redir):
+    """The target of an input redirection (`< x`, `<> x`): a file the
+    command reads."""
+
+
+class _Core(list):
+    """A stage's effective command and arguments (_core). `chdirs`: (value,
+    token) for each wrapper flag that runs the command in a directory
+    (`sudo -D dir`, `env -C dir`); `replace`: the replace string of the
+    xargs that runs it (`xargs -I {}`), or None."""
+
+    __slots__ = ("chdirs", "replace")
 
 
 def _token(text: str, word, cls=_Token) -> _Token:
@@ -430,12 +479,14 @@ def _printed(words: list, level: int, literal, bash: bool) -> tuple:
 
 def _stage_words(stage, level: int, literal, bash: bool) -> tuple:
     """(tokens, overflowed) for one parsed stage: the words after brace
-    expansion, the redirection targets (_Redir), then the words its
-    substitutions print. `overflowed`: the words are past a brace cap and
-    stay as written. A redirection target past a cap raises _TooManyWords:
-    it is a file name no rule can skip."""
+    expansion, the redirection targets (_Redir; _Input for `< x`), then the
+    words its substitutions print. `overflowed`: the words are past a brace
+    cap and stay as written. A redirection target past a cap raises
+    _TooManyWords: it is a file name no rule can skip."""
     words, words_over = _spread(stage.words, bash)
-    redirs, redirs_over = _spread(stage.redirs, bash, _Redir)
+    inputs, inputs_over = _spread([w for w in stage.redirs if any(w is x for x in stage.inputs)], bash, _Input)
+    outputs, outputs_over = _spread([w for w in stage.redirs if not any(w is x for x in stage.inputs)], bash, _Redir)
+    redirs, redirs_over = inputs + outputs, inputs_over or outputs_over
     added_redirs = len(redirs) - len(stage.redirs)
     if redirs_over or (added_redirs and len(words) - len(stage.words) + added_redirs > MAX_BRACE_STAGE):
         raise _TooManyWords
@@ -458,17 +509,49 @@ def _computed(token: str) -> bool:
     return "$" in name or "`" in name or ")" in name or "}" in name
 
 
+def _chdir_value(flags: tuple, tokens: list[str], i: int):
+    """(directory, the token holding it) when the wrapper flag at tokens[i]
+    is one of `flags` (CHDIR_FLAGS: `-D dir`, `-Ddir`, `--chdir=dir`,
+    `--chdir dir`), else None."""
+    word = tokens[i]
+    short, long_name = flags
+    if word in flags:
+        return (tokens[i + 1], tokens[i + 1]) if i + 1 < len(tokens) else None
+    if word.startswith(long_name + "="):
+        return word[len(long_name) + 1 :], word
+    if word.startswith(short) and not word.startswith("--") and len(word) > len(short):
+        return word[len(short) :], word
+    return None
+
+
+def _xargs_replace(flag: str, value: str | None) -> str | None:
+    """The replace string an xargs flag sets: `-I R`, `-IR`, `-J R` (BSD),
+    `-i[R]` and `--replace[=R]` (default `{}`), else None."""
+    if flag in ("-I", "-J"):
+        return value
+    if flag.startswith(("-I", "-J")):
+        return flag[2:]
+    if flag.startswith("-i"):
+        return flag[2:] or "{}"
+    if flag == "--replace" or flag.startswith("--replace="):
+        return flag.partition("=")[2] or "{}"
+    return None
+
+
 def _core(tokens: list[str]) -> tuple[list[str], bool, bool]:
     """(core, via_xargs, computed): the stage's effective command and
-    arguments. Leading assignments, shell keywords and wrappers (sudo, env,
-    time, nice, nohup, ...) are skipped, and for `xargs [flags] cmd` the
-    command xargs runs (`via_xargs`: its operands arrive on stdin). A
-    command word computed at run time (_computed) may be any command, a
-    reader or a wrapper, so it is skipped as a wrapper would be and the
-    stage is reported `computed`; with nothing after it, it stays the
-    command word."""
+    arguments, a _Core. Leading assignments, shell keywords and the
+    hook_utils.WRAPPERS (sudo, env, time, nice, nohup, command, exec,
+    builtin) with their flags are skipped; a wrapper flag that runs the
+    command in a directory is kept in core.chdirs. For `xargs [flags] cmd`
+    it is the command xargs runs (`via_xargs`: its operands arrive on
+    stdin), with the replace string of -I in core.replace. A command word
+    computed at run time (_computed) may be any command, a reader or a
+    wrapper, so it is skipped as a wrapper would be and the stage is
+    reported `computed`; with nothing after it, it stays the command word."""
     i, n = 0, len(tokens)
     computed = False
+    chdirs: list = []
     while i < n:
         word = tokens[i]
         name = command_name(word)
@@ -477,22 +560,28 @@ def _core(tokens: list[str]) -> tuple[list[str], bool, bool]:
         elif _computed(word):
             computed = True
             i += 1
-        elif name in _WRAPPERS:
+        elif name in WRAPPERS:
             i += 1
             while i < n and tokens[i].startswith("-") and len(tokens[i]) > 1:
-                i += 2 if tokens[i] in _WRAPPERS[name] else 1
+                found = _chdir_value(CHDIR_FLAGS[name], tokens, i) if name in CHDIR_FLAGS else None
+                if found is not None:
+                    chdirs.append(found)
+                i += 2 if tokens[i] in WRAPPERS[name] else 1
         else:
             break
     if computed and i >= n:
         i = n - 1
-    core = tokens[i:]
+    core, via_xargs, replace = _Core(tokens[i:]), False, None
     if core and command_name(core[0]) == "xargs":
         j = 1
         while j < len(core) and core[j].startswith("-"):
+            value = core[j + 1] if j + 1 < len(core) else None
+            replace = _xargs_replace(core[j], value) or replace
             j += 2 if core[j] in _XARGS_VALUE else 1
         if core[j:]:
-            return core[j:], True, computed
-    return core, False, computed
+            core, via_xargs = _Core(core[j:]), True
+    core.chdirs, core.replace = chdirs, replace if via_xargs else None
+    return core, via_xargs, computed
 
 
 def _nested(core: list[str]) -> str | None:
@@ -582,8 +671,8 @@ def _script_pipelines(script, depth: int, literal) -> list:
     (tokens, via_xargs, computed) stages, then the pipelines of its
     substitutions, and a _Scope for each heredoc body a command reads, each
     here-string a shell runs, and each nested shell command line. Raises
-    _TooManyWords when a stage that reads, lists, or feeds the next stage
-    has words past a brace cap."""
+    _TooManyWords when a stage has words past a brace cap, unless it is a
+    print or test command that ends its pipeline."""
     outer: list = []
     inner: list = []
     for pipeline in pipelines(script):
@@ -610,6 +699,10 @@ def _script_pipelines(script, depth: int, literal) -> list:
         for core, _, _ in stages:
             line = _nested([_source(t) for t in core])
             if line:
+                if core.replace:
+                    # xargs fills its replace string in at run time
+                    # (`xargs -I{} sh -c 'cd {}'`).
+                    line = line.replace(core.replace, _XARGS_INPUT)
                 inner.append(_Scope(_pipelines(line, depth + 1)))
         if stages:
             outer.append(stages)
@@ -652,6 +745,11 @@ def _flatten(readings) -> list:
 # Base directories: every directory the command may run in
 # ---------------------------------------------------------------------------
 
+def _depth(path: str) -> int:
+    """The number of components of an absolute path (C:/a/b has 3)."""
+    return path.replace("\\", "/").rstrip("/").count("/") + 1
+
+
 def _run_time(token) -> bool:
     """A word whose value is known only at run time: it holds a substitution
     or a parameter expansion (`$X`, `$(pwd)`, `${D:-x}`)."""
@@ -659,14 +757,22 @@ def _run_time(token) -> bool:
     return word is not None and bool(word.subs or word.params or "$" in word.text)
 
 
+def _cd_value(value: str, token) -> tuple[str | None, bool]:
+    """(target, unknown) for one directory a cd or a wrapper flag names, as
+    written. It is unknown when known only at run time (`$X`, `$(...)`, an
+    xargs replace string), the previous or next directory (`-`, `+`, `~-`)
+    or a directory stack entry (`+1`, `~2`)."""
+    if _run_time(token) or value in ("-", "+") or _STACK_INDEX.fullmatch(value) or _TILDE_UNKNOWN.match(value):
+        return None, True
+    return value or None, False
+
+
 def _cd_targets(core: list[str]) -> tuple[list[str], bool]:
     """(targets, unknown) for a cd, pushd or Set-Location stage: the
-    directories it may move to, as written, and whether it may move to one
-    the check cannot know. Only its own operand words count: not a
+    directories it may move to, and whether it may move to one the check
+    cannot know (_cd_value). Only its own operand words count: not a
     redirection target (`cd x 2>/dev/null`), a word a substitution prints
-    or a flag (`-P`, `-Path`), though `-Path:x` gives x. A word known only
-    at run time (`$X`, `$(...)`), `-` and `+` (the previous and the next
-    directory) and a stack index (`pushd +1`) are unknown. With no operand,
+    or a flag (`-P`, `-Path`), though `-Path:x` gives x. With no operand,
     cd goes home, bash pushd swaps the top two directories (unknown) and
     Push-Location stays where it is."""
     name = command_name(core[0])
@@ -677,15 +783,17 @@ def _cd_targets(core: list[str]) -> tuple[list[str], bool]:
     for word in (t for t in core[1:] if type(t) is _Token):
         if word == "--" and not after_dashes:
             after_dashes = True
-        elif _run_time(word) or word in ("-", "+") or _STACK_INDEX.fullmatch(word):
-            operands += 1
-            unknown = True
-        elif word.startswith("-") and not after_dashes:
-            targets.extend(c for c in _path_candidates(word) if c)
+            continue
+        if word.startswith("-") and word != "-" and not after_dashes and not _STACK_INDEX.fullmatch(word):
+            values = [c for c in _path_candidates(word) if c]
         else:
             operands += 1
-            if word:
-                targets.append(word)
+            values = [word]
+        for value in values:
+            target, unsure = _cd_value(value, word)
+            unknown = unknown or unsure
+            if target:
+                targets.append(target)
     if not operands and not targets:
         if name == "pushd":
             unknown = True
@@ -696,13 +804,14 @@ def _cd_targets(core: list[str]) -> tuple[list[str], bool]:
 
 def _moves(readings) -> tuple[list[list[str]], bool]:
     """(targets, unknown): for each reading, the cd targets found anywhere in
-    it (nested command lines, substitutions and subshells included), and
-    whether any reading may move to a directory the check cannot know (see
-    _cd_targets). A popd past the directories pushed before it in its
-    reading, or given an argument, is unknown too: it returns to one from
-    before the command. A stage whose command word is a word a substitution
-    prints (`x=$(cd ..)`) is no cd: that cd runs in the substitution, which
-    is walked as a pipeline of its own."""
+    it (nested command lines, substitutions and subshells included), with
+    the directories wrappers run a command in (`sudo -D dir`, `env -C
+    dir`), and whether any reading may move to a directory the check cannot
+    know (see _cd_value). A popd past the directories pushed before it in
+    its reading, or given an argument, is unknown too: it returns to one
+    from before the command. A stage whose command word is a word a
+    substitution prints (`x=$(cd ..)`) is no cd: that cd runs in the
+    substitution, which is walked as a pipeline of its own."""
     per_reading: list[list[str]] = []
     unknown = False
     for reading in readings:
@@ -717,6 +826,11 @@ def _moves(readings) -> tuple[list[list[str]], bool]:
                         walk(nested)
                     continue
                 for core, _, _ in item:
+                    for value, token in core.chdirs:
+                        target, unsure = _cd_value(value, token)
+                        unknown = unknown or unsure
+                        if target:
+                            targets.append(target)
                     if type(core[0]) is not _Token:
                         continue
                     name = command_name(core[0])
@@ -741,36 +855,45 @@ def _combinations(start: str, targets: list[str], found: dict, budget: list) -> 
     by applying some of `targets`, each at most as often as it appears, in
     any order: a cd in a subshell, a substitution, a background job or a
     branch may not run, and one in a function may run after a later one.
+    An absolute target lands in the same place whatever ran before it, so
+    each distinct one is a starting point of its own and only the relative
+    targets are combined, from the cwd and from each absolute target.
     `budget` is [moves left]. Raises _TooManyDirs past MAX_BASES
     directories or when the moves run out."""
+    absolute = [absolute_path(t, start) for t in targets if _ABSOLUTE.match(t)]
     counts: dict[str, int] = {}
     for target in targets:
-        counts[target] = counts.get(target, 0) + 1
+        if not _ABSOLUTE.match(target):
+            counts[target] = counts.get(target, 0) + 1
     names = list(counts)
-    # An absolute target ends in the same place however often it runs.
-    limits = [1 if _ABSOLUTE.match(t) else counts[t] for t in names]
-    first = (start, (0,) * len(names))
-    seen = {first}
-    frontier = [first]
-    while frontier:
-        following = []
-        for path, used in frontier:
-            for k, target in enumerate(names):
-                if used[k] == limits[k]:
-                    continue
-                budget[0] -= 1
-                if budget[0] < 0:
-                    raise _TooManyDirs
-                state = (absolute_path(target, path), used[:k] + (used[k] + 1,) + used[k + 1 :])
-                if state in seen:
-                    continue
-                seen.add(state)
-                following.append(state)
-                if state[0] not in found:
-                    found[state[0]] = None
-                    if len(found) > MAX_BASES:
+    limits = [counts[t] for t in names]
+    for origin in dict.fromkeys([start, *absolute]):
+        if origin not in found:
+            found[origin] = None
+            if len(found) > MAX_BASES:
+                raise _TooManyDirs
+        first = (origin, (0,) * len(names))
+        seen = {first}
+        frontier = [first]
+        while frontier:
+            following = []
+            for path, used in frontier:
+                for k, target in enumerate(names):
+                    if used[k] == limits[k]:
+                        continue
+                    budget[0] -= 1
+                    if budget[0] < 0:
                         raise _TooManyDirs
-        frontier = following
+                    state = (absolute_path(target, path), used[:k] + (used[k] + 1,) + used[k + 1 :])
+                    if state in seen:
+                        continue
+                    seen.add(state)
+                    following.append(state)
+                    if state[0] not in found:
+                        found[state[0]] = None
+                        if len(found) > MAX_BASES:
+                            raise _TooManyDirs
+            frontier = following
 
 
 def _bases(per_reading: list[list[str]], start: str) -> list[str]:
@@ -823,15 +946,16 @@ def _search_family(utility: str) -> str | None:
     return "ag" if utility in ("ag", "ack") else None
 
 
-def _parse_search(tokens: list[str], utility: str) -> tuple[list[int], set[int]]:
+def _parse_search(tokens: list[str], utility: str) -> tuple[list[int], set[int], list[str]]:
     """For grep/rg/ag/ack: the indices of the positional words (not flags,
-    not flag values) and of the words that are pattern text -- the value of
-    -e/--regexp, or the first positional when no flag supplies the pattern.
-    A short cluster takes the value of its first value letter: `-A 2`,
-    `-rnA 2`, `-A2`."""
+    not flag values), those of the words that are pattern text -- the value
+    of -e/--regexp, or the first positional when no flag supplies the
+    pattern -- and the pattern files it reads (-f/--file). A short cluster
+    takes the value of its first value letter: `-A 2`, `-rnA 2`, `-A2`."""
     short, long_names = _SEARCH_VALUE_FLAGS[_search_family(utility)]
     positional: list[int] = []
     pattern: set[int] = set()
+    files: list[str] = []
     explicit = False
     i, n = 1, len(tokens)
     while i < n:
@@ -841,14 +965,18 @@ def _parse_search(tokens: list[str], utility: str) -> tuple[list[int], set[int]]
             positional.extend(range(i, n))
             break
         if word.startswith("--"):
-            name, eq, _ = word[2:].partition("=")
+            name, eq, value = word[2:].partition("=")
             if name in ("regexp", "file", "files"):
                 explicit = True
             if name == "regexp" and eq:
                 pattern.add(i - 1)
+            if name == "file" and eq:
+                files.append(value)
             if name in long_names and not eq and i < n:
                 if name == "regexp":
                     pattern.add(i)
+                if name == "file":
+                    files.append(tokens[i])
                 i += 1
         elif word.startswith("-") and len(word) > 1:
             for k, letter in enumerate(word[1:], 2):
@@ -858,6 +986,8 @@ def _parse_search(tokens: list[str], utility: str) -> tuple[list[int], set[int]]
                 attached = k < len(word)
                 if letter == "e":
                     pattern.add(i - 1 if attached else i)
+                if letter == "f" and (attached or i < n):
+                    files.append(word[k:] if attached else tokens[i])
                 if not attached and i < n:
                     i += 1
                 break
@@ -865,7 +995,7 @@ def _parse_search(tokens: list[str], utility: str) -> tuple[list[int], set[int]]
             positional.append(i - 1)
     if not explicit and positional:
         pattern.add(positional[0])
-    return positional, pattern
+    return positional, pattern, files
 
 
 def _pattern_indices(tokens: list[str], utility: str) -> set[int]:
@@ -942,31 +1072,96 @@ def _name_args(tokens: list[str], utility: str, full: bool) -> tuple[list[str], 
     return [c for t in args for c in _path_candidates(t)], [t for t in args if t.startswith("-")]
 
 
+def _path_operands(tokens: list[str], utility: str, computed: bool) -> list[str]:
+    """The paths a reading or listing stage reads or lists, as written: its
+    own operand words, not its flags, flag values or search pattern
+    (`tail -n 20 x`, `find x -name y`, `rg -g '*.py' k x`); the pattern files
+    of a search (`grep -f pats`), a Get-Content -Path value and a findstr
+    /g: or /f: file; and its input redirections (`< x`). An output
+    redirection (`> x`) is written, not read. After a computed command word
+    (`computed`) every word that is not a flag may be a path."""
+    own = [tokens[0], *(t for t in tokens[1:] if type(t) is _Token)]
+    inputs = [c for t in tokens if isinstance(t, _Input) for c in _path_candidates(t)]
+    if computed:
+        return _operands(["", *own]) + inputs
+    if _search_family(utility):
+        positional, pattern, files = _parse_search(own, utility)
+        return [own[i] for i in positional if i not in pattern] + files + inputs
+    if utility == "find":
+        roots = []
+        for t in own[1:]:
+            if t.startswith(("-", "(", "!")):
+                break
+            roots.append(t)
+        return roots + inputs
+    if utility in ("select-string", "sls", "gc", "get-content"):
+        table = _SELECT_VALUES if utility in ("select-string", "sls") else _GC_VALUES
+        pattern = _pattern_indices(own, utility)
+        out: list[str] = []
+        i = 1
+        while i < len(own):
+            word = own[i]
+            i += 1
+            name = _ps_value_flag(word, table)
+            if name and name not in ("path", "literalpath"):
+                i += ":" not in word
+            elif word.startswith("-"):
+                out.extend(_path_candidates(word))  # -Path:x
+            elif i - 1 not in pattern:
+                out.append(word)
+        return out + inputs
+    if utility == "findstr":
+        switches = [t for t in own[1:] if _SWITCH_RE.fullmatch(t)]
+        plain = _operands(own, utility)
+        explicit = any(s.lower().startswith(("/c:", "/g:")) for s in switches)
+        files = [s.split(":", 1)[1] for s in switches if s.lower().startswith(("/g:", "/f:"))]
+        return (plain if explicit else plain[1:]) + files + inputs
+    if utility in _DUMP_VALUE:
+        out = []
+        skip = False
+        for word in own[1:]:
+            if skip:
+                skip = False
+            elif word.startswith("-") and len(word) > 1:
+                skip = word in _DUMP_VALUE[utility]
+            else:
+                out.append(word)
+        return out + inputs
+    return _operands(own, utility) + inputs
+
+
 # ---------------------------------------------------------------------------
 # Recursion
 # ---------------------------------------------------------------------------
 
-def _recursive_roots(tokens: list[str], utility: str, base: str) -> list[str] | None:
+def _recursive_roots(tokens: list[str], utility: str, base: str, exists=os.path.exists) -> list[str] | None:
     """Directories a recursive content search or listing in this stage
-    walks, or None when the stage does not recurse. Flag values are not
-    roots (`rg -C 2 KEY`, `gci -Recurse -Depth 3`). For grep/rg/ag/ack, a
-    root that does not exist on disk may be a flag value this parse missed,
-    so the cwd is searched as well. The roots and the pattern are read from
-    the stage's own words: a redirection target is not a root, and the
-    words its substitutions print and its ${...} operands are roots of
-    their own (`grep -r KEY $(echo ..)`), never the pattern and never a
-    missing root (`grep -rn "${PAT:-TODO}" src` searches src)."""
+    walks, each once, or None when the stage does not recurse. Flag values
+    are not roots (`rg -C 2 KEY`, `gci -Recurse -Depth 3`). For
+    grep/rg/ag/ack, a root that does not exist on disk (`exists`) may be a
+    flag value this parse missed, so the cwd is searched as well. The roots
+    and the pattern are read from the stage's own words: a redirection
+    target is not a root, and the words its substitutions print and its
+    ${...} operands are roots of their own (`grep -r KEY $(echo ..)`),
+    never the pattern and never a missing root (`grep -rn "${PAT:-TODO}"
+    src` searches src)."""
+    roots = _roots(tokens, utility, base, exists)
+    return None if roots is None else list(dict.fromkeys(roots))
+
+
+def _roots(tokens: list[str], utility: str, base: str, exists) -> list[str] | None:
+    """_recursive_roots before duplicates are dropped."""
     own = [tokens[0], *(t for t in tokens[1:] if type(t) is _Token)]
     printed = [t for t in tokens[1:] if type(t) is str]
     flags = [t for t in tokens[1:] if t.startswith("-")]
     if utility in _ALWAYS_RECURSIVE or (
         utility in _GREP and any(_GREP_RECURSE_RE.fullmatch(f) for f in flags)
     ):
-        positional, pattern = _parse_search(own, utility)
+        positional, pattern, _ = _parse_search(own, utility)
         roots = [own[i] for i in positional if i not in pattern] or ["."]
         if any(
-            not _escaped(r) and not set("*?[") & set(r) and not os.path.exists(absolute_path(r, base))
-            for r in roots
+            not _escaped(r) and not set("*?[") & set(r) and not exists(absolute_path(r, base))
+            for r in dict.fromkeys(roots)
         ):
             roots.append(".")
         return roots + printed
@@ -1015,14 +1210,18 @@ def _ignores_gitignore(tokens: list[str]) -> bool:
     )
 
 
-def _reaches_vault(direct: list[tuple[list[str], str]], base: str, vaults, vg, forms) -> bool:
+def _reaches_vault(direct: list[tuple[list[str], str]], base: str, vaults, vg, forms, exists=os.path.exists, relative_only=False) -> bool:
     """A recursive stage rooted at an ancestor of a vault. `vg` is the
-    loaded vault_guard module; `forms(root, base)` is vg.path_forms, cached
-    and counted by the caller."""
+    loaded vault_guard module; `forms(root, base)` is vg.path_forms and
+    `exists` os.path.exists, both counted by the caller. With
+    `relative_only` the absolute roots are skipped: they were checked from
+    the cwd and name the same place from every base."""
     for tokens, utility in direct:
-        roots = _recursive_roots(tokens, utility, base)
+        roots = _recursive_roots(tokens, utility, base, exists)
         if roots is None:
             continue
+        if relative_only:
+            roots = [r for r in roots if not _ABSOLUTE.match(r)]
         # rg/ag skip the gitignored in-project vault unless told not to.
         honours_gitignore = utility in _GITIGNORE_AWARE and not _ignores_gitignore(tokens)
         reachable = [v for v in vaults if not (v.in_project and honours_gitignore)]
@@ -1047,51 +1246,59 @@ def _matches_dump_command(command: str, cwd: str | None = None) -> str | None:
         return _BRACES
     start = os.path.normpath(cwd or os.getcwd())
     per_reading, unknown = _moves(readings)
-    vg = vaults = found = None
+    vg = vaults = None
     # Path resolution (realpath) is the costly step, and the readings and
     # the bases repeat most paths, so each absolute path is resolved once.
     resolved: dict = {}  # absolute path -> inside a vault
     forms_of: dict = {}  # absolute path -> vault_guard.path_forms
-    spent = 0  # resolutions against bases other than the cwd
+    spent = 0  # cost of the checks against bases other than the cwd
 
-    def charge(base: str) -> None:
+    def charge(base: str, units: int) -> None:
         nonlocal spent
         if base != start:
-            spent += 1
-            if spent > MAX_BASE_CHECKS:
+            spent += units
+            if spent > MAX_BASE_COST:
                 raise _TooManyDirs
 
     def inside(path: str, base: str) -> bool:
         key = absolute_path(path, base)
+        charge(base, 1 if key in resolved else 1 + _depth(key))
         if key not in resolved:
-            charge(base)
             resolved[key] = vg.inside_vault(path, base, vaults)
         return resolved[key]
 
     def forms(path: str, base: str) -> list:
         key = absolute_path(path, base)
+        charge(base, 1 if key in forms_of else 1 + _depth(key))
         if key not in forms_of:
-            charge(base)
             forms_of[key] = vg.path_forms(path, base)
         return forms_of[key]
 
-    def bases() -> list[str]:
-        nonlocal found
-        if found is None:
-            found = _bases(per_reading, start)
-        return found
+    def exists_from(base: str):
+        def exists(path: str) -> bool:
+            charge(base, 1 + _depth(path))
+            return os.path.exists(path)
 
-    def check(pipeline) -> str | None:
+        return exists
+
+    def local(pipeline) -> tuple:
+        """(match, rest) for one pipeline: the name rule, then the location
+        rule from the cwd, which also settles every absolute path. `rest`
+        holds what the other bases still have to check, or is None."""
         nonlocal vg, vaults
         utilities = [command_name(core[0]) for core, _, _ in pipeline]
         hit = next((u for u in utilities if u in _READ_UTILITIES or u in _LIST_UTILITIES), None)
         # A computed command word may be any reader.
         if not hit and any(computed for _, _, computed in pipeline):
             hit = _COMPUTED
+        # A shell that xargs runs reads the words it is given
+        # (`echo x | xargs -I{} sh -c 'cat {}'`).
+        if not hit:
+            hit = next((u for (_, via_xargs, _), u in zip(pipeline, utilities) if via_xargs and u in _LINE_RUNNERS), None)
         # The name rule needs the text "vault" in some word, as parsed (an
         # escape or a brace can split it in the raw command).
         if not hit and not any("vault" in t.lower() for core, _, _ in pipeline for t in core):
-            return None
+            return None, None
         if vg is None:
             # vault_guard holds the one definition of "a vault path". It is
             # imported only here: most Bash calls run no read or list
@@ -1105,8 +1312,8 @@ def _matches_dump_command(command: str, cwd: str | None = None) -> str | None:
         # (`echo private_vault/x | xargs cat`). A match is never empty: an
         # empty command word is reported as _COMPUTED.
         paths: list[str] = []
-        # The operands of the stages that read or list, and of every stage
-        # when one feeds xargs: the paths an unknown cwd makes unknown.
+        # The paths the stages that read or list take (and those of every
+        # stage when one feeds xargs): the ones an unknown cwd makes unknown.
         reads: list[str] = []
         feeds = any(via_xargs for _, via_xargs, _ in pipeline)
         for (core, _, computed), utility in zip(pipeline, utilities):
@@ -1114,42 +1321,70 @@ def _matches_dump_command(command: str, cwd: str | None = None) -> str | None:
                 continue
             # Running a file under a vault (./private_vault/run.sh) is a read.
             if vg.names_vault_operand(core[0]):
-                return hit or utility or _COMPUTED
+                return hit or utility or _COMPUTED, None
             candidates, flags = _name_args(core, utility, full=bool(hit))
             if any(vg.names_vault_operand(c) for c in (*candidates, *flags)):
-                return hit or utility or _COMPUTED
+                return hit or utility or _COMPUTED, None
             # After a computed command word, the next word may be an operand.
-            operands = (_path_candidates(core[0]) if computed else []) + candidates
-            paths += operands
+            paths += (_path_candidates(core[0]) if computed else []) + candidates
             if feeds or computed or utility in _READ_UTILITIES or utility in _LIST_UTILITIES:
-                reads += operands
+                reads += _path_operands(core, utility, computed)
         if not hit:
-            return None
+            return None, None
         if vaults is None:
             vaults = vg.vault_dirs()  # reads .env (or its cache)
         if not vaults:
-            return None
+            return None, None
         # Stages that run their own operands; an xargs stage gets them on stdin.
         direct = [(core, u) for (core, via_xargs, _), u in zip(pipeline, utilities) if not via_xargs]
-        relative = _relative_reads(paths, direct, start)
-        # A cd to a directory known only at run time: a relative path in a
-        # read or listing may be anywhere, a vault included.
-        if unknown and relative and _relative_reads(reads, direct, start):
-            return _UNRESOLVED
-        # Absolute paths name the same place from every base.
-        for base in bases() if relative else [start]:
-            if any(inside(c, base) for c in paths):
+        lists = any(_lists_cwd(core, u) for core, u in direct)
+        paths = list(dict.fromkeys(paths + reads))
+        if any(inside(c, start) for c in paths) or (lists and inside(".", start)):
+            return hit, None
+        if _reaches_vault(direct, start, vaults, vg, forms):
+            return hit, None
+        if not _relative_reads(paths, direct, start):
+            return None, None
+        return None, (hit, [c for c in paths if not _ABSOLUTE.match(c)], reads, direct, lists)
+
+    def elsewhere(rest, bases: list[str]) -> str | None:
+        """The location rule from the bases other than the cwd, for the
+        relative paths and roots `rest` (from local) left."""
+        hit, relative, _, direct, lists = rest
+        for base in bases[1:]:
+            if any(inside(c, base) for c in relative) or (lists and inside(".", base)):
                 return hit
-            if any(_lists_cwd(core, u) for core, u in direct) and inside(".", base):
-                return hit
-            if _reaches_vault(direct, base, vaults, vg, forms):
+            if _reaches_vault(direct, base, vaults, vg, forms, exists_from(base), relative_only=True):
                 return hit
         return None
 
+    def unresolved(rest) -> bool:
+        """A cd to a directory known only at run time, or a path under one
+        (`~-/x`), with a relative path in a read or listing: it may be
+        anywhere, a vault included."""
+        _, _, reads, direct, _ = rest
+        return (unknown or any(_TILDE_UNKNOWN.match(p) for p in reads)) and _relative_reads(reads, direct, start)
+
+    # A plain vault read is reported as such, before the unknown-cwd and the
+    # base-cap reasons: first from the cwd, then from the other bases.
+    pending = []
+    for pipeline in _flatten(readings):
+        match, rest = local(pipeline)
+        if match:
+            return match
+        if rest:
+            pending.append(rest)
+    capped = False
     try:
-        return next((m for m in map(check, _flatten(readings)) if m), None)
+        found = _bases(per_reading, start) if pending else []
+        match = next((m for m in (elsewhere(rest, found) for rest in pending) if m), None)
+        if match:
+            return match
     except _TooManyDirs:
-        return _DIRS
+        capped = True
+    if any(unresolved(rest) for rest in pending):
+        return _UNRESOLVED
+    return _DIRS if capped else None
 
 
 def evaluate(data) -> str | None:
@@ -1185,10 +1420,11 @@ def reason(matched_utility: str) -> str:
         return (
             f"Vault Privacy Rule (#188): this command changes directory in more "
             f"ways than the vault check follows (over {MAX_BASES} directories it "
-            f"may run in, {MAX_BASE_STEPS} cd combinations tried, or "
-            f"{MAX_BASE_CHECKS} path checks against them), so it is denied rather "
-            "than allowed unchecked. Split it into simpler commands or use "
-            "absolute paths. See .claude/hooks/secret_dump_guard.py."
+            f"may run in, {MAX_BASE_STEPS} cd combinations tried, or path checks "
+            f"against them costing over {MAX_BASE_COST} units, one per path "
+            "component), so it is denied rather than allowed unchecked. Split "
+            "it into simpler commands or use absolute paths. See "
+            ".claude/hooks/secret_dump_guard.py."
         )
     if isinstance(matched_utility, _UnknownDir):
         return (

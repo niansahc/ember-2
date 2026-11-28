@@ -22,6 +22,8 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import time
+from pathlib import PurePath
 from types import SimpleNamespace
 
 import pytest
@@ -1085,8 +1087,8 @@ def test_a_command_word_reading_nested_command_is_an_ordinary_match(hermetic_hoo
 
 
 # --- parity with the ember-2-installer guards: the shell tokenizer ----------
-# Each pair is a command the installer's parser denies and ember-2's shlex
-# scan allowed, and a near-identical benign command (the control).
+# Each pair is a command the installer's parser denies, and a near-identical
+# benign command (the control).
 TOKENIZER_PARITY = [
     # Bash brace expansion runs before the rules.
     ("cat private_{vault,x}/f", "cat private_{docs,x}/f"),
@@ -1134,6 +1136,30 @@ def test_a_brace_expansion_past_the_caps_is_denied(hermetic_hook_project):
     assert guard._matches_dump_command("cat x{a,b}{a,b}", cwd) is None
 
 
+def test_any_stage_but_a_trailing_print_past_the_brace_caps_is_denied(hermetic_hook_project):
+    """A stage past the brace caps is denied whatever it runs, not only a
+    reader: its words cannot be checked. Control: a print or test command
+    that ends its pipeline keeps them, since they reach no reader."""
+    cwd = str(hermetic_hook_project)
+    big = "{a,b}" * 9
+    for command in (f"python x{big}", f"touch x{big}", f"git add x{big}"):
+        assert isinstance(guard._matches_dump_command(command, cwd), guard._BraceTooBig), command
+    assert guard._matches_dump_command(f"echo x{big}", cwd) is None
+    assert guard._matches_dump_command(f"test -e x{big}", cwd) is None
+
+
+def test_a_wrapper_before_git_keeps_its_message_prose(hermetic_hook_project):
+    """command, exec and builtin are wrappers for the heredoc prose rule too
+    (one table, hook_utils.WRAPPERS), so a git message behind one is text.
+    Control: the same heredoc fed to git as words is scanned."""
+    cwd = str(hermetic_hook_project)
+    body = "see private_vault/a.json for details"
+    for wrapper in ("command", "exec", "sudo -u root", "time -p"):
+        message = f"{wrapper} git commit -m \"$(cat <<'EOF'\n{body}\nEOF\n)\""
+        assert guard._matches_dump_command(message, cwd) is None, wrapper
+    assert guard._matches_dump_command(f"command git log $(cat <<'EOF'\n{body}\nEOF\n)", cwd)
+
+
 def test_a_brace_overflow_is_denied_through_the_hook_process(hermetic_hook_project):
     payload = {"tool_name": "Bash", "tool_input": {"command": "cat x" + "{a,b}" * 9}, "cwd": str(hermetic_hook_project)}
     output = hook_output(_run_hook(payload))
@@ -1141,11 +1167,9 @@ def test_a_brace_overflow_is_denied_through_the_hook_process(hermetic_hook_proje
     assert "brace expansion" in output["permissionDecisionReason"]
 
 
-# --- #321 review: parser regressions and older bypasses ---------------------
+# --- parser forms that hide a reader ------------------------------------------
 # Each pair is a command that reads the vault and the same command over src/
 # (the control: the deny comes from the vault path, not from the form).
-# REGRESSIONS were denied on origin/main and allowed by the first parser
-# port; the tests keep that deny.
 REGRESSIONS = [
     # A command word that is only a substitution has no text of its own.
     ("$(echo cat) private_vault/a", "$(echo cat) src/a"),
@@ -1163,7 +1187,6 @@ REGRESSIONS = [
     ('bash -c "${X:-cat private_vault/a}"', 'bash -c "${X:-cat src/a}"'),
 ]
 
-# Allowed on origin/main too.
 OLDER_BYPASSES = [
     ("cat ${X:-private_vault/a}", "cat ${X:-src/a}"),
     ("cat ${X:+private_vault/a}", "cat ${X:+src/a}"),
@@ -1317,36 +1340,35 @@ def test_case_outside_a_substitution_keeps_its_commands(hermetic_hook_project):
     assert guard._matches_dump_command("echo $(case x in x) echo a;; esac) $(cat src/a)", cwd) is None
 
 
-# --- #321 second review: base directories and the remaining fixes ----------
+# --- base directories: every directory the command may run in ---------------
 # Each pair is a vault read (by location: the configured vault sub/vault)
 # and the same command over sub/src, the control. Every one of these reads
-# the vault in Bash. Findings 1-3 and the heredoc form of 2 were denied on
-# origin/main and allowed at 05fc1c4; the rest were allowed on both.
+# the vault in Bash.
 BASE_CASES = [
-    # 1. An `esac` read up to a ) ends its case, so the ) closes $(...).
+    # An `esac` read up to a ) ends its case, so the ) closes $(...).
     ('echo "$(case x in x) echo a;; esac)"; cat sub/vault/f', 'echo "$(case x in x) echo a;; esac)"; cat sub/src/f'),
     ('x="$(case x in x) echo a;; esac)" ; cat sub/vault/f', 'x="$(case x in x) echo a;; esac)" ; cat sub/src/f'),
-    # 2. A nested read is checked against every base, not the last one.
+    # A nested read is checked against every base, not the last one.
     ("cd sub/vault; bash <<'X'\ncat f\nX\ncd ..", "cd sub/src; bash <<'X'\ncat f\nX\ncd .."),
     ("cd sub; bash <<EOF\ncat vault/f\nEOF\ncd ..", "cd sub; bash <<EOF\ncat src/f\nEOF\ncd .."),
     ("cd sub; echo $(cat vault/f); cd ..", "cd sub; echo $(cat src/f); cd .."),
     ("cd sub; bash -c 'cat vault/f'; cd ..", "cd sub; bash -c 'cat src/f'; cd .."),
     ("cd sub; eval 'cat vault/f'; cd ..", "cd sub; eval 'cat src/f'; cd .."),
-    # 3. A cd inside a substitution removes no base.
+    # A cd inside a substitution removes no base.
     ("cd sub/vault; x=$(cd ..); cat f", "cd sub/src; x=$(cd ..); cat f"),
     ("cd sub/vault; d=`cd ..`; cat f", "cd sub/src; d=`cd ..`; cat f"),
     ("cd sub/vault; `cd ..`; cat f", "cd sub/src; `cd ..`; cat f"),
     ("cd sub/vault; $(cd ..); cat f", "cd sub/src; $(cd ..); cat f"),
-    # 4. A redirection target is not where cd goes.
+    # A redirection target is not where cd goes.
     ("cd sub/vault 2>/dev/null; cat f", "cd sub/src 2>/dev/null; cat f"),
     ("cd sub/vault > out.txt; cat f", "cd sub/src > out.txt; cat f"),
-    # 5. A cd in a subshell or a background job removes no base.
+    # A cd in a subshell or a background job removes no base.
     ("cd sub/vault; (cd ..); cat f", "cd sub/src; (cd ..); cat f"),
     ("cd sub/vault; cd .. & cat f", "cd sub/src; cd .. & cat f"),
     ("cd sub/vault && (cd .. ) && cat f", "cd sub/src && (cd .. ) && cat f"),
-    # 6. popd returns to a directory this command already reached.
+    # popd returns to a directory this command already reached.
     ("cd sub/vault; pushd ..; popd; cat f", "cd sub/src; pushd ..; popd; cat f"),
-    # 7. A ${...} default holding a / is still a computed command word.
+    # A ${...} default holding a / is still a computed command word.
     ("${X:-/bin/cat} sub/vault/f", "${X:-/bin/cat} sub/src/f"),
     ('"${X:-/bin/cat}" sub/vault/f', '"${X:-/bin/cat}" sub/src/f'),
     ("${X:-/bin/ls} sub/vault", "${X:-/bin/ls} sub/src"),
@@ -1355,6 +1377,33 @@ BASE_CASES = [
     ("cd sub; (cd ..); cd vault; cat f", "cd sub; (cd ..); cd src; cat f"),
     ("cd sub/src; (cd /); cd ..; (cd /); cd vault; cat f", "cd sub/src; (cd /); cd ..; (cd /); cd src; cat f"),
     ("g() { cd vault; }; cd sub; g; cat f", "g() { cd src; }; cd sub; g; cat f"),
+    # ~+ is the working directory: resolved against every base, like ./.
+    ("cat ~+/sub/vault/f", "cat ~+/sub/src/f"),
+    ("cat ~+0/sub/vault/f", "cat ~+0/sub/src/f"),
+    ("cat ~0/sub/vault/f", "cat ~0/sub/src/f"),
+    ("cd ~+/sub/vault; cat f", "cd ~+/sub/src; cat f"),
+    ("cd ~+/sub; cat vault/f", "cd ~+/sub; cat src/f"),
+    # A wrapper's value flag is skipped with its value; one that runs the
+    # command in a directory adds that directory as a base.
+    ("sudo -D /tmp cat sub/vault/f", "sudo -D /tmp cat sub/src/f"),
+    ("time -f %e cat sub/vault/f", "time -f %e cat sub/src/f"),
+    ("time -o /tmp/x cat sub/vault/f", "time -o /tmp/x cat sub/src/f"),
+    ("/usr/bin/time -f %e cat sub/vault/f", "/usr/bin/time -f %e cat sub/src/f"),
+    ("exec -a name cat sub/vault/f", "exec -a name cat sub/src/f"),
+    ("sudo -D sub/vault cat f", "sudo -D sub/src cat f"),
+    ("sudo --chdir=sub/vault cat f", "sudo --chdir=sub/src cat f"),
+    ("sudo -Dsub/vault cat f", "sudo -Dsub/src cat f"),
+    ("env -C sub/vault cat f", "env -C sub/src cat f"),
+    ("env --chdir sub/vault ls", "env --chdir sub/src ls"),
+    # Ten absolute cd targets are ten bases, each a start of its own.
+    (
+        "cd /x0; cd /x1; cd /x2; cd /x3; cd /x4; cd /x5; cd /x6; cd /x7; cd /x8; cd /x9; cd sub; cat vault/f",
+        "cd /x0; cd /x1; cd /x2; cd /x3; cd /x4; cd /x5; cd /x6; cd /x7; cd /x8; cd /x9; cd sub; cat src/f",
+    ),
+    # The words xargs gives a shell are operands of that shell's readers.
+    ("echo sub/vault/f | xargs -I{} sh -c 'cat {}'", "echo sub/src/f | xargs -I{} sh -c 'cat {}'"),
+    ("echo sub/vault/f | xargs sh -c 'cat \"$1\"' _", "echo sub/src/f | xargs sh -c 'cat \"$1\"' _"),
+    ("echo sub/vault/f | xargs --replace=@ sh -c 'cat @'", "echo sub/src/f | xargs --replace=@ sh -c 'cat @'"),
 ]
 
 
@@ -1369,7 +1418,7 @@ def test_the_same_read_beside_the_vault_is_allowed(sub_vault, command):
 
 
 def test_an_esac_ends_its_case_before_the_closing_paren(hermetic_hook_project):
-    """Finding 1 by name, and the false nesting deny it caused: nine closed
+    """The same rule by name, and with no false nesting deny: nine closed
     cases in a row nest nothing. Control: the same nine with a read after
     them are denied."""
     cwd = str(hermetic_hook_project)
@@ -1394,11 +1443,29 @@ UNKNOWN_CWD = [
     "popd && cat f",
     "pushd && cat f",
     "pushd +1 && cat f",
-    "cd $X && grep -r KEY src",
-    "cd $X && grep -r KEY",
+    "cd $X && grep -r KEY sub/src",
+    "cd $X && rg KEY",
     "cd $X && ls",
     "cat f; cd $X",
     "bash -c 'cd $X'; cat f",
+    # ~- is the previous directory and ~N a directory stack entry.
+    "cd ~-; cat vault/f",
+    "cd ~-; ls",
+    "cat ~-/vault/f",
+    "cd ~1; cat f",
+    "cat ~+1/f",
+    "cd $X; cat ~+/f",
+    # xargs fills in its replace string; a wrapper's directory can be unknown.
+    "echo x | xargs -I{} sh -c 'cd {}; cat f'",
+    "echo sub | xargs -I{} sh -c 'cd {}/vault && cat f'",
+    "echo x | xargs -I% bash -c 'cd %; ls'",
+    'sudo -D "$X" cat f',
+    # A relative path operand, input redirection or pattern file is a read.
+    "cd $X && tail -n 20 a",
+    "cd $X && find src -name foo",
+    "cd $X && cat < a",
+    "cd $X && Get-Content -Tail 5 a",
+    "cd $X && sls foo a",
 ]
 
 
@@ -1425,9 +1492,62 @@ def test_an_unknown_cd_target_leaves_absolute_paths_checked(sub_vault):
         "cd $X; echo hi",
         "cd $(git rev-parse --show-toplevel) && git status",
         "pushd sub/src && cat f && popd",
+        f"cd ~-; cat {root}/sub/src/f",
+        f"echo x | xargs -I{{}} sh -c 'cat {root}/sub/src/f'",
+        f'sudo -D "$X" cat {root}/sub/src/f',
+        "cat ~/notes.txt",
     ):
         assert guard._matches_dump_command(command, cwd) is None, command
     assert guard._matches_dump_command(f"cd $X && cat {root}/sub/vault/f", cwd) == "cat"
+
+
+def test_an_unknown_cd_target_counts_only_real_path_operands(sub_vault):
+    """After an unknown cd, a flag value, a number, a search pattern or an
+    output redirection is not a path the command reads, so an all-absolute
+    command is checked as usual. Control: the same commands with one
+    relative operand, pattern file or input redirection are denied."""
+    cwd = str(sub_vault)
+    root = sub_vault.as_posix()
+    for command in (
+        f"cd $X && tail -n 20 {root}/sub/src/f",
+        f"cd $X && head -c 100 {root}/sub/src/f",
+        f"cd $X && xxd -l 64 {root}/sub/src/f",
+        f"cd $X && od -N 16 {root}/sub/src/f",
+        f"cd $X && find {root}/sub/src -name foo",
+        f"cd $X && grep -rn foo --include=*.py {root}/sub/src",
+        f"cd $X && rg -n foo -g '*.py' {root}/sub/src",
+        f"cd $X && cat {root}/sub/src/f > out.txt",
+        f"cd $X && ls {root}/sub/src > out.txt",
+        f"cd $X && cat < {root}/sub/src/f",
+        f"cd $X && grep -f {root}/sub/src/pats {root}/sub/src/f",
+        f"cd $X && Get-Content -Tail 5 {root}/sub/src/f",
+        f"cd $X && sls -Pattern foo -Path {root}/sub/src/f",
+    ):
+        assert guard._matches_dump_command(command, cwd) is None, command
+    for command in (
+        f"cd $X && tail -n 20 {root}/sub/src/f g",
+        f"cd $X && find {root}/sub/src g -name foo",
+        f"cd $X && grep -f pats.txt {root}/sub/src/f",
+        f"cd $X && grep -fpats.txt {root}/sub/src/f",
+        f"cd $X && cat < g",
+        f"cd $X && Get-Content -Path g",
+    ):
+        assert isinstance(guard._matches_dump_command(command, cwd), guard._UnknownDir), command
+
+
+def test_a_plain_vault_read_is_reported_first(sub_vault):
+    """A vault read found from the cwd or from another base is reported as
+    such, before the unknown-cwd and the base-cap reasons. Control: with
+    the read beside the vault, the command still gets those reasons."""
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command("cat sub/vault/f; cd a; cd b; cd c; cd d; cd e", cwd) == "cat"
+    assert guard._matches_dump_command("cd $X; cat sub/vault/f", cwd) == "cat"
+    # src does not exist, so grep searches the cwd, an ancestor of the vault.
+    assert guard._matches_dump_command("cd $X && grep -r KEY src", cwd) == "grep"
+    assert guard._matches_dump_command("cd $X && grep -r KEY", cwd) == "grep"
+    assert guard._matches_dump_command("cd $X; cd sub; cat vault/f", cwd) == "cat"
+    assert isinstance(guard._matches_dump_command("cat sub/src/f; cd a; cd b; cd c; cd d; cd e", cwd), guard._DirsTooMany)
+    assert isinstance(guard._matches_dump_command("cd $X; cat sub/src/f", cwd), guard._UnknownDir)
 
 
 def test_past_the_base_caps_the_command_is_denied(sub_vault):
@@ -1448,17 +1568,33 @@ def test_past_the_base_caps_the_command_is_denied(sub_vault):
     assert guard._matches_dump_command("cd a; cd b; cd c; cd d; cd e; echo hi", cwd) is None
 
 
-def test_past_the_check_budget_the_command_is_denied(sub_vault, monkeypatch):
-    """Each base other than the cwd adds path resolutions; past
-    MAX_BASE_CHECKS (lowered here to keep the test fast) the command is
-    denied. Control: the same paths with no cd are checked against the cwd
-    alone, and under the budget the cd is checked as usual."""
-    monkeypatch.setattr(guard, "MAX_BASE_CHECKS", 8)
+def test_past_the_check_cost_the_command_is_denied(sub_vault, monkeypatch):
+    """Each path check against a base other than the cwd costs one unit plus
+    one per component of a path not resolved before; past MAX_BASE_COST
+    (lowered here to five checks) the command is denied. Control: the same
+    paths with no cd are checked against the cwd alone, and three checks
+    are under the budget."""
     cwd = str(sub_vault)
+    per_check = 1 + len(PurePath(cwd, "sub", "src", "p0").parts)
+    monkeypatch.setattr(guard, "MAX_BASE_COST", 5 * per_check)
     paths = " ".join(f"p{k}" for k in range(9))
     assert isinstance(guard._matches_dump_command(f"cd sub/src; cat {paths}", cwd), guard._DirsTooMany)
     assert guard._matches_dump_command(f"cat {paths}", cwd) is None
     assert guard._matches_dump_command("cd sub/src; cat p0 p1 p2", cwd) is None
+
+
+def test_a_deep_base_costs_more_than_a_shallow_one(sub_vault):
+    """realpath walks every component, so a check against a 255-deep base
+    costs about 255 times one against the cwd's child; the real budget
+    stops such a chain quickly. Control: a 20-deep chain with the same reads
+    is checked and allowed."""
+    cwd = str(sub_vault)
+    start = time.perf_counter()
+    hit = guard._matches_dump_command("cd a;" * 255 + " cat x y z w", cwd)
+    elapsed = time.perf_counter() - start
+    assert isinstance(hit, guard._DirsTooMany)
+    assert elapsed < 3.0, f"took {elapsed:.2f} s"
+    assert guard._matches_dump_command("cd a;" * 20 + " cat x y z w", cwd) is None
 
 
 def test_base_directory_denies_through_the_hook_process(sub_vault):

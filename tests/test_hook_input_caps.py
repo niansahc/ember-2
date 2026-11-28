@@ -348,6 +348,51 @@ def test_a_brace_flood_is_expanded_to_its_last_word_within_the_bound(in_repo_vau
     assert elapsed < 3.0, f"took {elapsed:.2f} s"
 
 
+# cd floods: secret_dump_guard finds the directories a command may run in
+# once, and caps them (MAX_BASES, MAX_BASE_STEPS, MAX_BASE_CHECKS). The
+# per-reading flood took 39-46 s when every cd moved one tracked base and
+# the pipelines after it were resolved again.
+_CD_FLOODS = {
+    "per-reading": "cd sub\\x; cat a; " * 900,
+    "distinct-chain": "".join(f"cd d{k}; " for k in range(1500)) + "cat a",
+    "up-and-down": "cd ..; cd a; " * 1200 + "cat f",
+    "one-cd-many-paths": "cd a; cat " + " ".join(f"p{k}" for k in range(2700)),
+}
+
+
+@pytest.mark.parametrize("guard", SHELL_GUARDS)
+@pytest.mark.parametrize("name", sorted(_CD_FLOODS))
+def test_hook_process_checks_a_cd_flood_in_time(guard, name, in_repo_vault_project):
+    """A vault directory exists, so the reads are resolved against the
+    directories. A deny past the base caps is a finished check; only the
+    error deny is a failure."""
+    command = _CD_FLOODS[name]
+    assert len(command) <= MAX_COMMAND_CHARS
+    payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
+    start = time.perf_counter()
+    result = run_hook(guard, payload, cwd=in_repo_vault_project)
+    elapsed = time.perf_counter() - start
+    assert result.returncode == 0 and "could not complete" not in result.stdout
+    assert elapsed < 3.0, f"took {elapsed:.2f} s"
+
+
+def test_a_cd_flood_is_denied_by_the_base_caps_in_time(in_repo_vault_project):
+    """Control for the test above: the per-reading flood is really checked.
+    It is denied with the base-cap reason, in time, and its first ten
+    repeats, under the caps, are checked and allowed."""
+    unit = "cd sub\\x; cat a; "
+    for count, denied in ((900, True), (10, False)):
+        payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=unit * count)
+        start = time.perf_counter()
+        out = hook_output(run_hook("secret_dump_guard.py", payload, cwd=in_repo_vault_project))
+        elapsed = time.perf_counter() - start
+        assert elapsed < 3.0, f"took {elapsed:.2f} s"
+        if denied:
+            assert out is not None and "changes directory in more ways" in out["permissionDecisionReason"]
+        else:
+            assert out is None
+
+
 _ENV_NAME = "." + "env"
 
 

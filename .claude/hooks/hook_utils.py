@@ -687,6 +687,21 @@ def _ansi_escape(s: str, i: int) -> tuple:
     return s[i : i + 2], 2
 
 
+_DIGITS = re.compile(r"[0-9]+")
+
+
+def _descriptor(builder: _WordBuilder) -> bool:
+    """The word read so far is only unquoted digits, so before a < or > it
+    is the redirection's file descriptor (as in Bash, only with nothing in
+    between)."""
+    return (
+        not builder.subs
+        and not builder.escaped
+        and all(quote is None for quote, _ in builder.parts)
+        and bool(_DIGITS.fullmatch("".join(builder.text)))
+    )
+
+
 class _ShellParser:
     """parse_shell's state: the command and the read position."""
 
@@ -955,15 +970,15 @@ class _ShellParser:
                 quote = c
                 cur()
                 self.i += 1
-            elif close == ")" and c == ")" and parens == 0 and cases:
-                # The ) of a case pattern: the command after it is its own pipeline.
-                flush()
-                tokens.append(";")
-                self.i += 1
             elif close == ")" and c == ")" and parens == 0:
+                # The word read up to this ) is finished first: an `esac`
+                # (`;; esac)`) ends its case, and the ) closes the $(...).
                 flush()
                 self.i += 1
-                break
+                if not cases:
+                    break
+                # The ) of a case pattern: the command after it is its own pipeline.
+                tokens.append(";")
             elif c == "\n":
                 flush()
                 tokens.append(";")
@@ -993,6 +1008,10 @@ class _ShellParser:
                 append(c)
                 self.i += 1
             elif c in _OPERATORS:
+                if c in "<>" and not arith and word is not None and _descriptor(word):
+                    # `2>/dev/null`, `0<x`: the digits are the redirection's
+                    # file descriptor, not a word of the command.
+                    word = None
                 flush()
                 j = i
                 while j < n and s[j] in _OPERATORS:
@@ -1022,7 +1041,10 @@ def parse_shell(command: str, flavor: str = "bash", depth: int = 0, backslash_li
     to its own closing brace, its substitutions parsed and its operand kept
     (Word.params); a backtick body ends at the first unescaped backtick and
     is parsed on its own; the ) of a case pattern in $(...) does not close
-    it. With `backslash_literal` every backslash is a path separator
+    it, while an `esac` read up to a ) (`;; esac)`) ends the case first.
+    Unquoted digits right before < or > (`2>/dev/null`) are the
+    redirection's file descriptor, not a word. With `backslash_literal`
+    every backslash is a path separator
     (`/`) instead, the reading PowerShell and cmd would give. Raises
     NestingLimit past MAX_DEPTH."""
     return _ShellParser(command, flavor, backslash_literal).script(depth, None, False)

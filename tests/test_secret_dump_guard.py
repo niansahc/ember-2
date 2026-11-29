@@ -31,6 +31,9 @@ import pytest
 from tests.conftest import HOOK_VAULT_NAME, hook_output, load_hook, relpath, run_hook
 
 guard = load_hook("secret_dump_guard.py")
+# The hook_utils the guard imported (load_hook put the hooks directory on
+# sys.path), so shared tables compare by identity.
+import hook_utils as guard_utils  # noqa: E402
 
 # Hermetic default: no test reads the developer's checkout or .env.
 pytestmark = pytest.mark.usefixtures("hermetic_hook_project")
@@ -1673,3 +1676,310 @@ def test_a_herestring_is_input_for_a_script_file(sub_vault, allowed, denied):
     cwd = str(sub_vault)
     assert guard._matches_dump_command(allowed, cwd) is None
     assert guard._matches_dump_command(denied, cwd)
+
+
+# --- a walk that starts in a vault -------------------------------------------
+# A recursive search with no root walks its working directory, so from inside
+# the vault (sub/vault) it reads the vault, .gitignore or not. Control: the
+# same search from sub/src, beside it.
+ROOTLESS_SEARCH = [
+    "grep -r foo",
+    "grep -rn foo",
+    "rg foo",
+    "rg -u foo",
+    "ack foo",
+    "find -name x",
+    "grep -d recurse foo",
+]
+
+
+@pytest.mark.parametrize("command", ROOTLESS_SEARCH)
+def test_a_search_with_no_root_inside_a_vault_is_denied(sub_vault, command):
+    assert guard._matches_dump_command(command, str(sub_vault / "sub" / "vault"))
+
+
+@pytest.mark.parametrize("command", ROOTLESS_SEARCH)
+def test_the_same_search_beside_the_vault_is_allowed(sub_vault, command):
+    assert guard._matches_dump_command(command, str(sub_vault / "sub" / "src")) is None
+
+
+# (deny, allow) from sub/src: a cd or a wrapper directory into the vault, and
+# the same into src.
+ROOTLESS_AFTER_CD = [
+    ("cd ../vault; grep -r foo", "cd ../src; grep -r foo"),
+    ("cd ../vault && rg foo", "cd ../src && rg foo"),
+    ("sudo -D ../vault rg foo", "sudo -D ../src rg foo"),
+    ("env -C ../vault grep -rn foo", "env -C ../src grep -rn foo"),
+]
+
+
+@pytest.mark.parametrize("denied, allowed", ROOTLESS_AFTER_CD)
+def test_a_search_with_no_root_after_a_cd_into_a_vault_is_denied(sub_vault, denied, allowed):
+    cwd = str(sub_vault / "sub" / "src")
+    assert guard._matches_dump_command(denied, cwd)
+    assert guard._matches_dump_command(allowed, cwd) is None
+
+
+def test_a_search_with_no_root_in_a_vault_outside_the_project_is_denied(configured):
+    """The configured vault outside the project, which nothing else covers.
+    Control: the same searches in its sibling directory are allowed."""
+    cwd = str(configured.project)
+    vault = configured.vault.as_posix()
+    other = (configured.outside / f"{HOOK_VAULT_NAME}_other").as_posix()
+    for template in ("cd {d} && grep -rn foo", "cd {d}/memory && grep -r foo", "env -C {d} grep -r foo", "cd {d}; rg foo"):
+        denied, allowed = template.format(d=vault), template.format(d=other).replace("/memory", "")
+        assert guard._matches_dump_command(denied, cwd), denied
+        assert guard._matches_dump_command(allowed, cwd) is None, allowed
+
+
+# --- options that hid a root, a command or a read -----------------------------
+# (deny, allow) from sub/src: find's leading options and grep -d recurse
+# before an ancestor of the vault, and the same before the cwd.
+LEADING_OPTIONS = [
+    ("find -L .. -name x", "find -L . -name x"),
+    ("find -H .. -name x", "find -H . -name x"),
+    ("find -P .. -name x", "find -P . -name x"),
+    ("find -O3 .. -name x", "find -O3 . -name x"),
+    ("find -D tree .. -name x", "find -D tree . -name x"),
+    ("find -L -- .. -name x", "find -L -- . -name x"),
+    ("grep -d recurse foo ..", "grep -d skip foo .."),
+    ("grep -nd recurse foo ..", "grep -nd recurse foo ."),
+    ("grep --directories recurse foo ..", "grep --directories recurse foo ."),
+]
+
+
+@pytest.mark.parametrize("denied, allowed", LEADING_OPTIONS)
+def test_leading_options_do_not_hide_a_root(sub_vault, denied, allowed):
+    cwd = str(sub_vault / "sub" / "src")
+    assert guard._matches_dump_command(denied, cwd)
+    assert guard._matches_dump_command(allowed, cwd) is None
+
+
+def test_a_listing_flag_value_is_not_its_root(in_repo_vault_project):
+    """A value flag of ls or tree, in a cluster too, takes the next word, so
+    the listing walks the cwd, the project root (an ancestor of the vault).
+    Control: the same listings of src."""
+    cwd = str(in_repo_vault_project)
+    for command in ("ls -R -I x", "ls -RI x", "ls -R --sort size", "tree -aL 2", "tree -d -L 2"):
+        assert guard._matches_dump_command(command, cwd), command
+        assert guard._matches_dump_command(f"{command} src", cwd) is None, command
+
+
+# (deny, allow): wrapper options read as getopt reads them, a value letter at
+# the end of a cluster taking the next word, and a directory flag inside one.
+WRAPPER_CLUSTERS = [
+    ("sudo -Hu root cat sub/vault/f", "sudo -Hu root cat sub/src/f"),
+    ("sudo -nu root cat sub/vault/f", "sudo -nu root cat sub/src/f"),
+    ("sudo -iu root cat sub/vault/f", "sudo -iu root cat sub/src/f"),
+    ("env -iu X cat sub/vault/f", "env -iu X cat sub/src/f"),
+    ("sudo -ED sub cat vault/f", "sudo -ED sub cat src/f"),
+    ("sudo -EDsub cat vault/f", "sudo -EDsub cat src/f"),
+    ("env -iC sub cat vault/f", "env -iC sub cat src/f"),
+    ("time -pf %e cat sub/vault/f", "time -pf %e cat sub/src/f"),
+    ("time -ao out cat sub/vault/f", "time -ao out cat sub/src/f"),
+]
+
+
+@pytest.mark.parametrize("denied, allowed", WRAPPER_CLUSTERS)
+def test_wrapper_option_clusters_do_not_hide_the_command(sub_vault, denied, allowed):
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command(denied, cwd) == "cat"
+    assert guard._matches_dump_command(allowed, cwd) is None
+
+
+def test_wrapper_options_are_one_reading_for_both_rules(hermetic_hook_project):
+    """hook_utils.wrapper_options reads the options, so the heredoc prose
+    rule finds git behind a cluster too. Control: the same heredoc fed to
+    git as words is scanned."""
+    words = ["sudo", "-iu", "root", "env", "-iC", "d", "git", "commit"]
+    assert guard_utils.command_start(words) == 6
+    assert guard_utils.wrapper_options("sudo", ["sudo", "-EDdir", "cat"], 1) == (2, [("-D", "dir", 1)])
+    cwd = str(hermetic_hook_project)
+    body = "see private_vault/a.json for details"
+    assert guard._matches_dump_command(f"sudo -iu root git commit -m \"$(cat <<'EOF'\n{body}\nEOF\n)\"", cwd) is None
+    assert guard._matches_dump_command(f"sudo -iu root git log $(cat <<'EOF'\n{body}\nEOF\n)", cwd)
+
+
+# (deny, allow): xargs options read as getopt reads them, its -a file, and an
+# xargs with no command, which echoes what it reads.
+XARGS_OPTIONS = [
+    ("echo sub/vault/f | xargs --max-args 1 cat", "echo sub/src/f | xargs --max-args 1 cat"),
+    ("echo sub/vault/f | xargs --max-procs 2 cat", "echo sub/src/f | xargs --max-procs 2 cat"),
+    ("echo sub/vault/f | xargs --max-chars 100 cat", "echo sub/src/f | xargs --max-chars 100 cat"),
+    ("echo sub/vault/f | xargs --process-slot-var X cat", "echo sub/src/f | xargs --process-slot-var X cat"),
+    ("printf sub/vault/f | xargs --delimiter , cat", "printf sub/src/f | xargs --delimiter , cat"),
+    ("echo sub/vault/f | xargs -0n 1 cat", "echo sub/src/f | xargs -0n 1 cat"),
+    ("echo sub/vault/f | xargs -tI {} cat {}", "echo sub/src/f | xargs -tI {} cat {}"),
+    ("xargs -a sub/vault/f echo", "xargs -a sub/src/f echo"),
+    ("xargs --arg-file sub/vault/f echo", "xargs --arg-file sub/src/f echo"),
+    ("xargs --arg-file=sub/vault/f cat", "xargs --arg-file=sub/src/f cat"),
+    ("xargs -a sub/vault/f", "xargs -a sub/src/f"),
+    ("xargs < sub/vault/f", "xargs < sub/src/f"),
+]
+
+
+@pytest.mark.parametrize("denied, allowed", XARGS_OPTIONS)
+def test_xargs_options_do_not_hide_the_read(sub_vault, denied, allowed):
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command(denied, cwd)
+    assert guard._matches_dump_command(allowed, cwd) is None
+
+
+def test_xargs_echoing_its_input_names_only_the_words_it_is_given(sub_vault):
+    """An xargs with no command fed a path prints the path, not the file:
+    allowed, as echo is. Controls: the same path as its input redirection or
+    -a file, or for cat to read, is denied; by name too, with no vault
+    directory."""
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command("echo sub/vault/f | xargs", cwd) is None
+    assert guard._matches_dump_command("xargs < sub/vault/f", cwd) == "xargs"
+    assert guard._matches_dump_command("xargs -a sub/vault/f", cwd) == "xargs"
+    assert guard._matches_dump_command("echo sub/vault/f | xargs cat", cwd) == "cat"
+    assert guard._matches_dump_command("xargs -a private_vault/a echo", cwd)
+
+
+# (deny, allow): an input redirection on a group, a compound or exec is read
+# by the commands in it or after it.
+GROUP_INPUT = [
+    ("{ cat; } < sub/vault/f", "{ cat; } < sub/src/f"),
+    ("(cat) < sub/vault/f", "(cat) < sub/src/f"),
+    ("if cat; then :; fi < sub/vault/f", "if cat; then :; fi < sub/src/f"),
+    ("{ head -n 1; } < sub/vault/f", "{ head -n 1; } < sub/src/f"),
+    ("exec < sub/vault/f; cat", "exec < sub/src/f; cat"),
+    ("cd sub; { cat; } < vault/f", "cd sub; { cat; } < src/f"),
+    ("while read l; do echo $l; done < sub/vault/f", "while read l; do echo $l; done < sub/src/f"),
+    ("{ cat; } 0< sub/vault/f", "{ cat; } 0< sub/src/f"),
+]
+
+
+@pytest.mark.parametrize("denied, allowed", GROUP_INPUT)
+def test_a_group_input_redirection_is_a_read(sub_vault, denied, allowed):
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command(denied, cwd) == guard._REDIRECTED
+    assert guard._matches_dump_command(allowed, cwd) is None
+
+
+def test_a_group_output_redirection_is_not_a_read(sub_vault, hermetic_hook_project):
+    """A group's output redirection writes the file. Control: the same file
+    as its input is read, and named in the in-repo form it is denied by
+    name with no vault directory."""
+    assert guard._matches_dump_command("{ cat; } > sub/vault/x", str(sub_vault)) is None
+    assert guard._matches_dump_command("{ cat; } < sub/vault/x", str(sub_vault)) == guard._REDIRECTED
+    assert guard._matches_dump_command("{ cat; } < private_vault/a", str(hermetic_hook_project)) == guard._REDIRECTED
+
+
+# --- after an unknown cd: the files a stage reads, and only those -------------
+def test_an_unknown_cd_target_denies_a_file_read_through_a_flag(sub_vault):
+    """od -w[N] and --width[=N], --strings[=N] take a value only attached,
+    so the next word is a file od reads; wc --files0-from and hexdump -f
+    name files the stage reads. Control: the same flags with absolute
+    files, or a value od takes as a separate word (-S 4), are allowed."""
+    cwd = str(sub_vault)
+    root = sub_vault.as_posix()
+    for command in (
+        "cd $X; od -w vault/f",
+        "cd $X; od --width vault/f",
+        "cd $X; od --strings vault/f",
+        "cd $X; od -c -w vault/f",
+        "cd $X; wc --files0-from=vault/f",
+        f"cd $X; hexdump -f fmt {root}/sub/src/f",
+        f"cd $X; hexdump -Cf fmt {root}/sub/src/f",
+    ):
+        assert isinstance(guard._matches_dump_command(command, cwd), guard._UnknownDir), command
+    for command in (
+        f"cd $X; od -w {root}/sub/src/f",
+        f"cd $X; od -w8 {root}/sub/src/f",
+        f"cd $X; od -S 4 {root}/sub/src/f",
+        f"cd $X; wc --files0-from={root}/sub/src/f",
+        f"cd $X; hexdump -f {root}/sub/src/fmt {root}/sub/src/f",
+    ):
+        assert guard._matches_dump_command(command, cwd) is None, command
+
+
+def test_an_unknown_cd_target_skips_option_values_and_stdin(sub_vault):
+    """A value letter at the end of a short cluster takes the next word
+    (`head -qn 5`), GNU ls, rg, grep, tree, od and strings value flags take
+    theirs, a pager's `+cmd` is a command, and `-` is stdin: none is a path
+    the stage reads. Control: the same commands with a relative operand
+    are denied."""
+    cwd = str(sub_vault)
+    f = f"{sub_vault.as_posix()}/sub/src/f"
+    d = f"{sub_vault.as_posix()}/sub/src"
+    allowed = (
+        f"cd $X; head -qn 5 {f}",
+        f"cd $X; tail -vn 5 {f}",
+        f"cd $X; tail -fn 5 {f}",
+        f"cd $X; ls -I x {d}",
+        f"cd $X; ls -lI x {d}",
+        f"cd $X; ls -w 80 {d}",
+        f"cd $X; ls --sort size {d}",
+        f"cd $X; rg --colors match:fg:red foo {d}",
+        f"cd $X; rg --color never foo {d}",
+        f"cd $X; grep --group-separator x foo {f}",
+        f"cd $X; less +F {f}",
+        f"cd $X; less -p foo {f}",
+        f"cd $X; more +10 {f}",
+        f"cd $X; tree -aL 2 {d}",
+        f"cd $X; strings -s , {f}",
+        f"cd $X; od --endian big {f}",
+        "cd $X && head -n 1 -",
+        "cd $X && tail -",
+        "cd $X && grep foo -",
+    )
+    for command in allowed:
+        assert guard._matches_dump_command(command, cwd) is None, command
+    for command in (
+        "cd $X; head -qn 5 a",
+        "cd $X; ls -I x src",
+        "cd $X; ls -I x",
+        "cd $X; less +F a",
+        "cd $X; tail -vn 5 -- a",
+        "cd $X && tail - a",
+    ):
+        assert isinstance(guard._matches_dump_command(command, cwd), guard._UnknownDir), command
+
+
+# --- deny reasons --------------------------------------------------------------
+def test_the_unknown_directory_reason_names_every_trigger(sub_vault):
+    """A path under ~- or a stack entry, an xargs replace string and a
+    wrapper's run-time directory leave the directory unknown with no cd, and
+    the reason says so. Control: a plain vault read keeps the read reason."""
+    cwd = str(sub_vault)
+    for command in (
+        "cat ~-/f",
+        "cat ~2/f",
+        "echo d | xargs -I{} sh -c 'cd {}; cat f'",
+        'sudo -D "$X" cat f',
+        'env -C "$X" cat f',
+        "cd $X && cat f",
+    ):
+        hit = guard._matches_dump_command(command, cwd)
+        assert isinstance(hit, guard._UnknownDir), command
+        text = guard.reason(hit)
+        assert "cannot resolve the working directory" in text
+        for trigger in ("sudo -D", "env -C", "xargs replace string", "~-", "stack entry"):
+            assert trigger in text, trigger
+    hit = guard._matches_dump_command("cat ~+/sub/vault/f", cwd)
+    assert hit == "cat" and "'cat' against a vault path" in guard.reason(hit)
+
+
+def test_a_plain_read_past_the_base_caps_is_reported_first(sub_vault):
+    """300 distinct cds are past MAX_BASES, but the absolute cd after them
+    is found first, and the read from it is reported as a read. Control: the
+    same command reading beside the vault gets the cap reason."""
+    cwd = str(sub_vault)
+    cds = "".join(f"cd d{k}; " for k in range(300))
+    root = sub_vault.as_posix()
+    assert guard._matches_dump_command(f"{cds}cd {root}/sub; cat vault/f", cwd) == "cat"
+    assert isinstance(guard._matches_dump_command(f"{cds}cd {root}/sub; cat src/f", cwd), guard._DirsTooMany)
+
+
+def test_a_quoted_brace_is_a_command_name_not_a_keyword(sub_vault):
+    """KEYWORDS is one set (hook_utils), without braces: an unquoted brace is
+    a separator, and a quoted one is a command name Bash cannot find.
+    Control: the group itself, and the quoted brace before a vault name."""
+    assert guard.KEYWORDS is guard_utils.KEYWORDS and "{" not in guard.KEYWORDS
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command("'{' cat sub/vault/f", cwd) is None
+    assert guard._matches_dump_command("{ cat sub/vault/f; }", cwd) == "cat"
+    assert guard._matches_dump_command("'{' cat private_vault/f", cwd)

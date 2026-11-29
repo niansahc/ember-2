@@ -430,35 +430,31 @@ _REDIRECT_FLOODS = {
 @pytest.mark.parametrize("guard", SHELL_GUARDS)
 @pytest.mark.parametrize("name", sorted(_REDIRECT_FLOODS))
 def test_hook_process_checks_a_redirection_flood_in_time(guard, name, in_repo_vault_project):
-    """A vault directory exists, so the targets are resolved against it."""
+    """A vault directory exists, so the targets are resolved against it; no
+    target names it, so the flood is allowed."""
     command = _REDIRECT_FLOODS[name]
     assert len(command) <= MAX_COMMAND_CHARS
     payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
     start = time.perf_counter()
     result = run_hook(guard, payload, cwd=in_repo_vault_project)
     elapsed = time.perf_counter() - start
-    assert result.returncode == 0 and "could not complete" not in result.stdout
+    assert result.returncode == 0 and hook_output(result) is None
     assert elapsed < 3.0, f"took {elapsed:.2f} s"
 
 
 @pytest.mark.parametrize("form", ["cat a\\b {}", "cat a\\b $(echo {})"], ids=["plain", "printed"])
 def test_a_redirection_flood_is_checked_to_its_last_target(form, in_repo_vault_project):
     """Control for the test above: the flood is really classified, in the
-    stage itself and inside a substitution. Its last target names the
-    vault, and the read is denied, in time; without it the flood is
-    allowed."""
-    for last, denied in (("<private_vault/top.json", True), ("<src/x", False)):
-        command = form.format("<a" * 7980 + " " + last)
-        assert len(command) <= MAX_COMMAND_CHARS
-        payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
-        start = time.perf_counter()
-        out = hook_output(run_hook("secret_dump_guard.py", payload, cwd=in_repo_vault_project))
-        elapsed = time.perf_counter() - start
-        assert elapsed < 3.0, f"took {elapsed:.2f} s"
-        if denied:
-            assert out is not None and "'cat' against a vault path" in out["permissionDecisionReason"]
-        else:
-            assert out is None
+    stage itself and inside a substitution. With its last target naming the
+    vault, the read is denied, in time."""
+    command = form.format("<a" * 7980 + " <private_vault/top.json")
+    assert len(command) <= MAX_COMMAND_CHARS
+    payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
+    start = time.perf_counter()
+    out = hook_output(run_hook("secret_dump_guard.py", payload, cwd=in_repo_vault_project))
+    elapsed = time.perf_counter() - start
+    assert elapsed < 3.0, f"took {elapsed:.2f} s"
+    assert out is not None and "'cat' against a vault path" in out["permissionDecisionReason"]
 
 
 _ENV_NAME = "." + "env"

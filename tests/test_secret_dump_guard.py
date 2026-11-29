@@ -19,7 +19,6 @@ pointing at a tmp vault outside it.
 
 from __future__ import annotations
 
-import ast
 import json
 import re
 import shutil
@@ -1692,7 +1691,9 @@ def test_a_herestring_is_input_for_a_script_file(sub_vault, allowed, denied):
 
 # --- a walk that starts in a vault -------------------------------------------
 # A recursive search with no root walks its working directory, so from inside
-# the vault (sub/vault) it reads the vault, .gitignore or not. No word of these
+# the vault (sub/vault) it reads the vault, .gitignore or not. grep reads a
+# cluster as getopt does: an r or R before its first value letter recurses,
+# digits included (-NUM is an option of its own: -2r, -rnC3). No word of these
 # is a relative path, which would resolve into the vault on its own; find's
 # file is an absolute path beside the vault ({root}: the project). Control: the
 # same search from sub/src, beside it.
@@ -1704,6 +1705,12 @@ ROOTLESS_SEARCH = [
     "ack foo",
     "find -newer {root}/sub/src/f",
     "grep -drecurse foo",
+    "grep -rnC3 foo",
+    "grep -rm1 foo",
+    "grep -rnA2 foo",
+    "grep -Rn5 foo",
+    "grep -2r foo",
+    "grep -5r foo",
 ]
 
 
@@ -1711,11 +1718,6 @@ ROOTLESS_SEARCH = [
 def test_a_search_with_no_root_inside_a_vault_is_denied(sub_vault, command):
     command = command.format(root=sub_vault.as_posix())
     assert guard._matches_dump_command(command, str(sub_vault / "sub" / "vault"))
-
-
-@pytest.mark.parametrize("command", ROOTLESS_SEARCH)
-def test_the_same_search_beside_the_vault_is_allowed(sub_vault, command):
-    command = command.format(root=sub_vault.as_posix())
     assert guard._matches_dump_command(command, str(sub_vault / "sub" / "src")) is None
 
 
@@ -1749,9 +1751,11 @@ def test_a_search_with_no_root_in_a_vault_outside_the_project_is_denied(configur
 
 
 # --- options that hid a root, a command or a read -----------------------------
-# (deny, allow) from sub/src: find's leading options and grep -d recurse
-# before an ancestor of the vault; the allowed side has them before the cwd,
-# or (grep -d skip) does not recurse.
+# (deny, allow) from sub/src: find's leading options, grep -d recurse (or a
+# -d value GNU grep reads as recurse: -d rec) and grep's recursive clusters
+# (-rnC3, -2r) before an ancestor of the vault; the allowed side has them
+# before the cwd, or does not recurse (-d skip, -d read; -Cr3, whose -C takes
+# `r3`).
 LEADING_OPTIONS = [
     ("find -L .. -name x", "find -L . -name x"),
     ("find -H .. -name x", "find -H . -name x"),
@@ -1762,41 +1766,6 @@ LEADING_OPTIONS = [
     ("grep -d recurse foo ..", "grep -d skip foo .."),
     ("grep -nd recurse foo ..", "grep -nd recurse foo ."),
     ("grep --directories recurse foo ..", "grep --directories recurse foo ."),
-]
-
-
-@pytest.mark.parametrize("denied, allowed", LEADING_OPTIONS)
-def test_leading_options_do_not_hide_a_root(sub_vault, denied, allowed):
-    cwd = str(sub_vault / "sub" / "src")
-    assert guard._matches_dump_command(denied, cwd)
-    assert guard._matches_dump_command(allowed, cwd) is None
-
-
-# GNU grep reads a short cluster as getopt does: it recurses when r or R comes
-# before the cluster's first value letter, digits included (-NUM is an option
-# of its own: -2r, -rnC3, -Rn5). Each runs from inside the vault with no root,
-# and the same search beside it is allowed.
-GREP_CLUSTER_ROOTLESS = [
-    "grep -rnC3 foo",
-    "grep -rm1 foo",
-    "grep -rnA2 foo",
-    "grep -Rn5 foo",
-    "grep -2r foo",
-    "grep -5r foo",
-]
-
-
-@pytest.mark.parametrize("command", GREP_CLUSTER_ROOTLESS)
-def test_a_recursive_grep_cluster_inside_a_vault_is_denied(sub_vault, command):
-    assert guard._matches_dump_command(command, str(sub_vault / "sub" / "vault"))
-    assert guard._matches_dump_command(command, str(sub_vault / "sub" / "src")) is None
-
-
-# (deny, allow) from sub/src: the same clusters, and a -d value that is an
-# unambiguous abbreviation of `recurse` (-d rec, as GNU grep accepts), before an
-# ancestor of the vault; the allowed side keeps the cwd, or does not recurse
-# (-Cr3: -C takes `r3`; -d read, -d skip).
-GREP_CLUSTER_ROOTS = [
     ("grep -rnC3 foo ..", "grep -rnC3 foo ."),
     ("grep -2r foo ..", "grep -2r foo ."),
     ("grep -rm1 foo ..", "grep -Cr3 foo .."),
@@ -1806,8 +1775,8 @@ GREP_CLUSTER_ROOTS = [
 ]
 
 
-@pytest.mark.parametrize("denied, allowed", GREP_CLUSTER_ROOTS)
-def test_a_recursive_grep_cluster_before_an_ancestor_is_denied(sub_vault, denied, allowed):
+@pytest.mark.parametrize("denied, allowed", LEADING_OPTIONS)
+def test_leading_options_do_not_hide_a_root(sub_vault, denied, allowed):
     cwd = str(sub_vault / "sub" / "src")
     assert guard._matches_dump_command(denied, cwd)
     assert guard._matches_dump_command(allowed, cwd) is None
@@ -1823,21 +1792,16 @@ def test_a_recursive_grep_cluster_from_the_project_root_is_denied(in_repo_vault_
 
 
 def test_a_listing_flag_value_is_not_its_root(in_repo_vault_project):
-    """A value flag of ls or tree, in a cluster too, takes the next word, so
-    the listing walks the cwd, the project root (an ancestor of the vault).
-    Control: the same listings of src."""
-    cwd = str(in_repo_vault_project)
-    for command in ("ls -R -I x", "ls -RI x", "ls -R --sort size", "tree -aL 2", "tree -d -L 2"):
-        assert guard._matches_dump_command(command, cwd), command
-        assert guard._matches_dump_command(f"{command} src", cwd) is None, command
-
-
-def test_a_tree_value_option_is_not_its_root(in_repo_vault_project):
-    """The tree 2.x options that take a value (tree 2.3.2), in a cluster too,
-    take the next word, so tree walks the cwd, the project root. Control: the
-    same listings of src."""
+    """A value flag of ls or tree (tree 2.3.2's), in a cluster too, takes the
+    next word, so the listing walks the cwd, the project root (an ancestor of
+    the vault). Control: the same listings of src."""
     cwd = str(in_repo_vault_project)
     for command in (
+        "ls -R -I x",
+        "ls -RI x",
+        "ls -R --sort size",
+        "tree -aL 2",
+        "tree -d -L 2",
         "tree --sort size",
         "tree -T title",
         "tree --timefmt %Y",
@@ -1976,8 +1940,10 @@ def test_a_command_xargs_runs_reads_no_path_of_its_own(sub_vault):
     assert isinstance(guard._matches_dump_command(f"cd $X; xargs -a {root}/sub/src/f nice cat f", cwd), guard._UnknownDir)
 
 
-# (deny, allow): an input redirection on a group, a compound or exec is read
-# by the commands in it or after it.
+# (deny, allow): an input redirection on a group, a compound (esac ends one
+# as fi and done do) or exec is read by the commands in it or after it,
+# whatever its target is named: a target named like a keyword, a wrapper or an
+# assignment is never skipped as one.
 GROUP_INPUT = [
     ("{ cat; } < sub/vault/f", "{ cat; } < sub/src/f"),
     ("(cat) < sub/vault/f", "(cat) < sub/src/f"),
@@ -1987,6 +1953,19 @@ GROUP_INPUT = [
     ("cd sub; { cat; } < vault/f", "cd sub; { cat; } < src/f"),
     ("while read l; do echo $l; done < sub/vault/f", "while read l; do echo $l; done < sub/src/f"),
     ("{ cat; } 0< sub/vault/f", "{ cat; } 0< sub/src/f"),
+    ("case x in x) cat;; esac < sub/vault/f", "case x in x) cat;; esac < sub/src/f"),
+    ("case x\nin x) cat;; esac < sub/vault/f", "case x\nin x) cat;; esac < sub/src/f"),
+    ("echo $(case x in x) cat;; esac < sub/vault/f)", "echo $(case x in x) cat;; esac < sub/src/f)"),
+    ("select x in a; do cat; done < sub/vault/f", "select x in a; do cat; done < sub/src/f"),
+    ("function f { cat; } < sub/vault/f", "function f { cat; } < sub/src/f"),
+    ("f() { cat; } < sub/vault/f", "f() { cat; } < sub/src/f"),
+    ("{ cat; } < sub/vault/env", "{ cat; } < sub/src/env"),
+    ("exec < sub/vault/env; cat", "exec < sub/src/env; cat"),
+    ("while read l; do echo $l; done < sub/vault/time", "while read l; do echo $l; done < sub/src/time"),
+    ("{ cat; } < sub/vault/done", "{ cat; } < sub/src/done"),
+    ("{ cat; } < sub/vault/command", "{ cat; } < sub/src/command"),
+    ("{ cat; } < sub/vault/if", "{ cat; } < sub/src/if"),
+    ("cd sub/vault; { cat; } < X=1", "cd sub/src; { cat; } < X=1"),
 ]
 
 
@@ -2000,72 +1979,23 @@ def test_a_group_input_redirection_is_a_read(sub_vault, denied, allowed):
 def test_a_group_output_redirection_is_not_a_read(sub_vault, hermetic_hook_project):
     """A group's output redirection writes the file. Control: the same file
     as its input is read, and named in the in-repo form it is denied by
-    name with no vault directory."""
+    name with no vault directory, a target named like a wrapper too."""
     assert guard._matches_dump_command("{ cat; } > sub/vault/x", str(sub_vault)) is None
     assert guard._matches_dump_command("{ cat; } < sub/vault/x", str(sub_vault)) == guard._REDIRECTED
     assert guard._matches_dump_command("{ cat; } < private_vault/a", str(hermetic_hook_project)) == guard._REDIRECTED
-
-
-def test_a_case_input_redirection_is_a_read(sub_vault):
-    """`esac` ends a compound as fi and done do, so the redirection after it
-    is read by the commands of the case. Control: the same case reading
-    sub/src."""
-    cwd = str(sub_vault)
-    for command in (
-        "case x in x) cat;; esac < sub/vault/f",
-        "case x\nin x) cat;; esac < sub/vault/f",
-        "echo $(case x in x) cat;; esac < sub/vault/f)",
-    ):
-        assert guard._matches_dump_command(command, cwd) == guard._REDIRECTED, command
-        assert guard._matches_dump_command(command.replace("vault", "src"), cwd) is None, command
+    assert guard._matches_dump_command("{ cat; } < private_vault/memory/env", str(hermetic_hook_project)) == guard._REDIRECTED
 
 
 def test_case_select_and_function_are_not_keywords(sub_vault):
     """The word after case, select, for or function is a subject, a variable
     or a name, not a command, and `in` opens no command, so none is in
-    KEYWORDS; their compounds' redirections are still read, through done, }
-    and esac. Control: a computed case subject is not taken for a computed
-    command word, which would make `in` a read."""
+    KEYWORDS; their compounds' redirections are read through done, } and esac
+    (GROUP_INPUT). Control: a computed case subject is not taken for a
+    computed command word, which would make `in` a read."""
     assert "esac" in guard_utils.KEYWORDS
     assert not {"case", "in", "select", "for", "function"} & guard_utils.KEYWORDS
-    cwd = str(sub_vault)
-    for command in (
-        "select x in a; do cat; done < sub/vault/f",
-        "function f { cat; } < sub/vault/f",
-        "f() { cat; } < sub/vault/f",
-    ):
-        assert guard._matches_dump_command(command, cwd) == guard._REDIRECTED, command
     root = sub_vault.as_posix()
-    assert guard._matches_dump_command(f'cd $X; case "$1" in a) cat {root}/sub/src/f;; esac', cwd) is None
-
-
-# (deny, allow): a redirection with no command is a read whatever its target
-# is named; a target named like a keyword, a wrapper or an assignment is never
-# skipped as one.
-NAMED_TARGET_INPUT = [
-    ("{ cat; } < sub/vault/env", "{ cat; } < sub/src/env"),
-    ("exec < sub/vault/env; cat", "exec < sub/src/env; cat"),
-    ("while read l; do echo $l; done < sub/vault/time", "while read l; do echo $l; done < sub/src/time"),
-    ("{ cat; } < sub/vault/done", "{ cat; } < sub/src/done"),
-    ("{ cat; } < sub/vault/command", "{ cat; } < sub/src/command"),
-    ("{ cat; } < sub/vault/if", "{ cat; } < sub/src/if"),
-    ("cd sub/vault; { cat; } < X=1", "cd sub/src; { cat; } < X=1"),
-]
-
-
-@pytest.mark.parametrize("denied, allowed", NAMED_TARGET_INPUT)
-def test_a_redirection_target_is_never_a_keyword_or_wrapper(sub_vault, denied, allowed):
-    cwd = str(sub_vault)
-    assert guard._matches_dump_command(denied, cwd) == guard._REDIRECTED
-    assert guard._matches_dump_command(allowed, cwd) is None
-
-
-def test_a_redirection_target_named_like_a_wrapper_is_denied_by_name(hermetic_hook_project):
-    """The name rule reads that target too, with no vault directory.
-    Control: the same name outside private_vault."""
-    cwd = str(hermetic_hook_project)
-    assert guard._matches_dump_command("{ cat; } < private_vault/memory/env", cwd) == guard._REDIRECTED
-    assert guard._matches_dump_command("{ cat; } < src/env", cwd) is None
+    assert guard._matches_dump_command(f'cd $X; case "$1" in a) cat {root}/sub/src/f;; esac', str(sub_vault)) is None
 
 
 # --- after an unknown cd: the files a stage reads, and only those -------------
@@ -2244,10 +2174,8 @@ def test_vault_guard_lists_what_this_guard_calls():
     """vault_guard's docstring names the functions this guard calls on it,
     the one definition of a vault path, so a change to one of them is
     checked against both guards. Control: the guard does call vault_guard."""
-    hooks = PurePath(guard.__file__).parent
-    with open(hooks / "secret_dump_guard.py", encoding="utf-8") as h:
+    with open(guard.__file__, encoding="utf-8") as h:
         calls = set(re.findall(r"\bvg\.(\w+)\(", h.read()))
-    with open(hooks / "vault_guard.py", encoding="utf-8") as h:
-        doc = ast.get_docstring(ast.parse(h.read()))
+    doc = load_hook("vault_guard.py").__doc__
     shared = re.search(r"Shared with secret_dump_guard\.py:(.*?)\(one", doc, re.S).group(1)
     assert calls and set(re.findall(r"(\w+)\(\)", shared)) == calls

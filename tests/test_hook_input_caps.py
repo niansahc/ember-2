@@ -417,11 +417,12 @@ def test_a_deep_cd_chain_is_stopped_by_the_cost_budget_in_time(in_repo_vault_pro
 
 
 # Redirection floods: every target of a stage is classified as an input or an
-# output once. The backslash makes the command read twice.
+# output once. The backslash makes the command read twice. Each took over
+# 3 s through the hook before the targets were classified in linear time.
 _REDIRECT_FLOODS = {
     "inputs": "cat " + "<a" * 8000,
     "inputs-two-readings": "cat a\\b " + "<a" * 8000,
-    "inputs-printed": "cat $(echo " + "<a " * 4000 + ")",
+    "inputs-printed": "cat a\\b $(echo " + "<a" * 8000 + ")",
     "mixed": "cat a\\b " + "<a >b" * 3200,
 }
 
@@ -440,12 +441,14 @@ def test_hook_process_checks_a_redirection_flood_in_time(guard, name, in_repo_va
     assert elapsed < 3.0, f"took {elapsed:.2f} s"
 
 
-def test_a_redirection_flood_is_checked_to_its_last_target(in_repo_vault_project):
-    """Control for the test above: the flood is really classified. Its last
-    target names the vault, and the read is denied, in time; without it
-    the flood is allowed."""
+@pytest.mark.parametrize("form", ["cat a\\b {}", "cat a\\b $(echo {})"], ids=["plain", "printed"])
+def test_a_redirection_flood_is_checked_to_its_last_target(form, in_repo_vault_project):
+    """Control for the test above: the flood is really classified, in the
+    stage itself and inside a substitution. Its last target names the
+    vault, and the read is denied, in time; without it the flood is
+    allowed."""
     for last, denied in (("<private_vault/top.json", True), ("<src/x", False)):
-        command = "cat a\\b " + "<a" * 7980 + " " + last
+        command = form.format("<a" * 7980 + " " + last)
         assert len(command) <= MAX_COMMAND_CHARS
         payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=command)
         start = time.perf_counter()

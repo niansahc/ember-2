@@ -68,9 +68,9 @@ Rules:
    message: scope `path` to a subdirectory, or anchor the pattern
    (src/**/*.py).
 
-Shared with secret_dump_guard.py: names_vault_path(), vault_dirs(),
-inside_vault() / covers_vault(), above_vault(), path_forms() (one
-definition of "a vault path"); absolute_path() lives in hook_utils.py. Paths are plain strings:
+Shared with secret_dump_guard.py: names_vault_operand(), vault_dirs(),
+covers_vault(), above_vault(), path_forms() (one definition of "a vault
+path"); absolute_path() lives in hook_utils.py. Paths are plain strings:
 this runs as a fresh process on every tool call, and pathlib/typing
 imports cost ~11 ms.
 

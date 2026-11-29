@@ -1292,10 +1292,13 @@ def output_words(script: Script, level: int, literal=frozenset(), budget=None) -
 # Heredoc bodies no command runs
 # ---------------------------------------------------------------------------
 
-# Words that can open a stage before the command it runs. One set for the
-# parser, command_start and secret_dump_guard._core; a brace never reaches
-# them, since the parser makes { and } separators.
-KEYWORDS = frozenset({"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!"})
+# Words that can open a stage before the command it runs, or close a compound
+# before its redirections (fi, done, esac). One set for the parser,
+# command_start and secret_dump_guard._core; a brace never reaches them,
+# since the parser makes { and } separators. Not case, select, for or
+# function: the word after them is a subject, a variable or a name, not a
+# command; nor `in`, which opens no command.
+KEYWORDS = frozenset({"if", "then", "else", "elif", "fi", "do", "done", "esac", "while", "until", "!"})
 # The wrappers that run the next word as the command, with the flags of each
 # that take a value (GNU and sudo 1.9 options), read by wrapper_options. One
 # table for command_start and secret_dump_guard._core.

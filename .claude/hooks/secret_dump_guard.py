@@ -29,7 +29,9 @@ commands of a group or compound, or after `exec` (`{ cat; } < x`, `done <
 x`, `esac < x`, `exec < x`), so it counts as a read of that file, as does
 the input redirection of read, mapfile or readarray (`read x < f`), which
 put the file into variables a later command prints; their own words are
-variable names, not paths.
+variable names and options, not paths, but for the -C callback of mapfile
+and readarray, a command line they run (walked as eval's words are) and a
+name-rule word.
 
 Command forms walked. The command is parsed by hook_utils.parse_shell (the
 ember-2-installer parser, Bash flavor) into pipe stages, Bash brace
@@ -51,8 +53,9 @@ effective command before any rule runs:
     a configured vault);
   - the bodies of `$(...)`, backticks, `<(...)` / `>(...)` (not inside
     single quotes), the command string of `bash|sh|zsh|dash|ksh|fish|
-    csh|tcsh -c`, `pwsh|powershell [-Command]`, `cmd /c|/k|/r`, `eval` and
-    `wsl [flags] [--|-e] CMD`, and a here-string a POSIX shell reads as
+    csh|tcsh -c`, `pwsh|powershell [-Command]`, `cmd /c|/k|/r`, `eval`,
+    `wsl [flags] [--|-e] CMD` and the -C callback of `mapfile|readarray`
+    (`-C cmd`, `-Ccmd`, `-tC cmd`), and a here-string a POSIX shell reads as
     commands (`bash <<< 'cmd'`; not `bash install.sh <<< text`, where it is
     the script's input) are parsed as command lines of their own, to a
     nesting depth of 8 (deeper is denied, with a reason that names the
@@ -66,8 +69,10 @@ effective command before any rule runs:
     a backtick body ends at the first unescaped backtick, so a `#` inside
     it ends there and `\\`...\\`` nests; the `)` of a `case` pattern does not
     close the `$(...)` around it, but an `esac` just before a `)` (`;;
-    esac)`) ends the case first; digits right before `<` or `>` (`2>`) are
-    the redirection's file descriptor, not a word;
+    esac)`) ends the case first; a case pattern is no command (a pattern
+    named `case` opens none, `a|esac)` ends none, and its own parentheses
+    close no subshell); digits right before `<` or `>` (`2>`) are the
+    redirection's file descriptor, not a word;
   - parentheses start a new segment, so `echo (gc x)` exposes `gc`;
   - a backslash is an escape as in Bash: before any character outside
     quotes (`private_vau\\lt` is `private_vault`), before $ ` " \\ inside
@@ -93,14 +98,21 @@ pattern operand of a content search is text, not a path, and is exempt
 (`rg private_vault src`). A wildcard names a vault only when it carries the
 literal text "vault" (`*vault*`); `priv*` is caught by location when a
 vault directory exists. The command word counts too: running a file under
-a vault (`./private_vault/run.sh`) is denied. A match is reported by the
-stage that reads, lists or walks the vault path, not by a reader elsewhere
-in its pipeline (a stage that reads nothing, by the reader it may feed, or
-by _PIPED when that is only a commandless input redirection, which reads
-its own file), and a deny reason never repeats a word under the vault: such
-a command word or redirection target is reported by a fixed label (_RUNS,
-_TARGET), as is a command word that is a path under a vault by location
-from a directory the command may run in, in a pipeline that reads nothing.
+a vault (`./private_vault/run.sh`) is denied, as is running one named like
+a wrapper, xargs or a keyword (`./private_vault/sudo x`), which the
+reduction to the effective command skips. A match is reported by the stage
+that reads, lists or walks the vault path, not by a reader elsewhere in
+its pipeline (a stage that reads nothing, by the reader it may feed, or by
+_PIPED when that is only a commandless input redirection, which reads its
+own file; a stage that runs no command, by the word that matched:
+_REDIRECTED for its input redirection, _TARGET for another target,
+_COMPUTED for a word a substitution gives), and a deny reason never
+repeats a word under the vault: such a command word or redirection target
+is reported by a fixed label (_RUNS, _TARGET). A name read from a command
+word that is a path (`./cat`) is reported only when the check places that
+file outside every vault from every directory the command may run in: at
+or under one it is _RUNS, whatever the file is named, and past the base
+caps or after a cd to a run-time directory _BY_PATH.
 Heredocs (hook_utils.literal_heredocs). A body behind a quoted delimiter is
 dropped only when its receiver stores it: `tee` to a file, `git ... -F -`,
 `gh ... --body-file -`, alone in its pipeline, and the `cat` of a
@@ -260,8 +272,12 @@ _LIST_UTILITIES = frozenset({
 _READERS = _READ_UTILITIES | _LIST_UTILITIES
 # Bash builtins that read their input redirection into variables a later
 # command prints (`read x < f; echo "$x"`): a read of that file only, since
-# their own words are variable names and options.
+# their own words are variable names and options, but for the callback of
+# mapfile and readarray, a command line they run (_callbacks).
 _STDIN_READERS = frozenset({"read", "mapfile", "readarray"})
+_MAPFILE = frozenset({"mapfile", "readarray"})
+# Their option letters that take a value (Bash: "d:u:n:O:tC:c:s:").
+_MAPFILE_VALUE = frozenset("dunOCcs")
 
 # Directory changes (see _moves). pushd and Push-Location also push the
 # directory they leave; popd and Pop-Location return to a pushed one.
@@ -384,11 +400,13 @@ _COMPUTED = "a command computed at run time"
 # the stdin of a group or compound (`{ cat; } < f`, `done < f`) or of the
 # shell itself (`exec < f`), which the commands in it or after it read.
 _REDIRECTED = "an input redirection"
-# The name rule's matches for a stage that runs no command and only writes
-# (`> private_vault/x`) and for a command word under a vault
-# (`./private_vault/run.sh`). Like _REDIRECTED, a fixed text, never a word of
-# the command; reason() and _reader tell these apart by identity, so a
-# command word with the same text is still a command word.
+# The matches for a redirection target of a stage that runs no command, other
+# than the input it reads (`> private_vault/x`), and for a command word under
+# a vault, by name or by location, whatever it is named
+# (`./private_vault/run.sh`, `cd vault; ./cat x`). Like _REDIRECTED, _PIPED
+# and _BY_PATH, a fixed text, never a word of the command: reason() tells
+# _REDIRECTED, _TARGET, _RUNS and _PIPED apart by identity, and _reader
+# _REDIRECTED, so a command word with the same text is still a command word.
 _TARGET = "a redirection target"
 _RUNS = "a command under a vault"
 # The match for a stage that reads nothing in a pipeline whose only reader is
@@ -396,6 +414,28 @@ _RUNS = "a command under a vault"
 # that redirection reads its own file, so _REDIRECTED would name a false
 # cause, and the stage's own command word may be a file under a vault.
 _PIPED = "a command piped with an input redirection"
+# The match named by a command word that is a path the check cannot place:
+# under a vault, or not, from a directory past the base caps or known only
+# at run time (`cd $X; ./x private_vault/y`). Never the word's own name.
+_BY_PATH = "a command run by its path"
+
+
+class _PathName(str):
+    """A utility name read from a command word that is a path (`./cat`,
+    `bin/x`), with that word in `word`: a match it would name is reported by
+    _RUNS when the file is at or under a vault, and by _BY_PATH when the
+    check cannot place it (_matches_dump_command, settle)."""
+
+    word = None
+
+
+def _path_name(utility: str, word) -> str:
+    """`utility` as a _PathName when its command word is a path."""
+    if type(word) is not _Token or ("/" not in word and "\\" not in word):
+        return utility
+    name = _PathName(utility)
+    name.word = word
+    return name
 
 
 class _DirsTooMany(str):
@@ -504,11 +544,14 @@ class _Core(list):
     """A stage's effective command and arguments (_core). `chdirs`: (value,
     token) for each wrapper flag that runs the command in a directory
     (`sudo -D dir`, `env -C dir`); `replace`: the replace string of the
-    xargs that runs it (`xargs -I {}`), or None; `xargs`: the stage is an
-    xargs, with or without a command, so its input redirections and -a
-    files are files xargs reads."""
+    xargs that runs it (`xargs -I {}`), or None; `xargs`: the xargs word of
+    an xargs stage, with or without a command, whose input redirections and
+    -a files are files xargs reads, else None; `skipped`: the words skipped
+    as a wrapper, a keyword or xargs that are paths (`./x/sudo`), which run
+    the file they name whatever it is named; `has_input`: it holds an
+    _Input (an input redirection or an xargs -a file)."""
 
-    __slots__ = ("chdirs", "replace", "xargs")
+    __slots__ = ("chdirs", "replace", "xargs", "skipped", "has_input")
 
 
 def _token(text: str, word, cls=_Token) -> _Token:
@@ -644,10 +687,13 @@ def _arg_file(text: str, holder) -> list:
 
 
 def _value_attached(token: str, k: int) -> bool:
-    """The flag word has a substitution or expansion right after its letter
-    at `k`, as written (`-a$(...)`, `-0a`...``): that letter's value."""
+    """The flag word's text ends at its letter at `k`, but a substitution
+    follows it, quoted or not (`-a$(...)`, `-a"$(...)"`, a backtick body):
+    that letter's value, computed at run time. Word.src writes a
+    substitution as $(...) and holds no quotes, so `-a""` is a bare -a that
+    takes the next word."""
     word = token.word
-    return word is not None and len(word.src) > k + 1 and word.src.startswith(token[: k + 1])
+    return word is not None and word.src.startswith(token[: k + 1]) and word.src[k + 1 : k + 2] == "$"
 
 
 def _xargs_options(core: list[str]) -> tuple[int, str | None, list]:
@@ -707,13 +753,17 @@ def _core(tokens: list[str]) -> tuple[list[str], bool, bool]:
     in a directory is kept in core.chdirs. For `xargs [flags] cmd` it is the
     command xargs runs (`via_xargs`: its operands arrive on stdin), with the
     replace string of -I in core.replace and the file of -a after its words;
-    core.xargs is set for any xargs stage, with a command or not. A command
-    word computed at run time (_computed) may be any command, a reader or a
-    wrapper, so it is skipped as a wrapper would be and the stage is
-    reported `computed`; with nothing after it, it stays the command word."""
+    core.xargs is the xargs word of any xargs stage, with a command or not,
+    else None. A command word computed at run time (_computed) may be any
+    command, a reader or a wrapper, so it is skipped as a wrapper would be
+    and the stage is reported `computed`. A skipped word that is a path
+    (`./x/sudo`, `./x/if`) runs the file it names: it is kept in
+    core.skipped for the name rule. With nothing after it, the last word
+    skipped as computed or as a path stays the command word."""
     i, n = 0, len(tokens)
     computed = False
     chdirs: list = []
+    skipped: list = []
     # Only the stage's own words: a redirection target is a file whatever it
     # is named (`{ cat; } < x/env`, `exec < x/done`).
     while i < n and type(tokens[i]) is _Token:
@@ -730,26 +780,62 @@ def _core(tokens: list[str]) -> tuple[list[str], bool, bool]:
             chdirs.extend((value, tokens[k]) for flag, value, k in values if flag in directory)
         else:
             break
-    if computed and i >= n:
+        if not _ASSIGNMENT.match(word) and ("/" in word or "\\" in word):
+            skipped.append(word)
+    if (computed or skipped) and i >= n:
         i = n - 1
     core, via_xargs, replace = _Core(tokens[i:]), False, None
-    xargs = bool(core) and type(core[0]) is _Token and command_name(core[0]) == "xargs"
+    xargs = core[0] if core and type(core[0]) is _Token and command_name(core[0]) == "xargs" else None
     if xargs:
         j, replace, arg_files = _xargs_options(core)
         if j < len(core) and type(core[j]) is _Token:
             core, via_xargs = _Core([*core[j:], *arg_files]), True
+            if "/" in xargs or "\\" in xargs:
+                skipped.append(xargs)
         else:
             # With no command xargs runs echo, which prints the words it
             # reads (`xargs < x`, `xargs -a x`).
             core = _Core([*core, *arg_files])
-    core.chdirs, core.replace, core.xargs = chdirs, replace if via_xargs else None, xargs
+    core.chdirs, core.replace, core.xargs, core.skipped = chdirs, replace if via_xargs else None, xargs, skipped
+    core.has_input = any(isinstance(t, _Input) for t in core)
     return core, via_xargs, computed
 
 
+def _callbacks(core: list[str]) -> list[tuple[str, str]]:
+    """(text, as written) for each -C callback of a mapfile or readarray
+    stage, its own words read as getopt reads them (`-C cmd`, `-Ccmd`, `-tC
+    cmd`, `-C$(...)`): a command line it runs for each chunk it reads."""
+    words = [t for t in core if type(t) is _Token]
+    out: list = []
+    k = 1
+    while k < len(words) and words[k].startswith("-") and words[k] != "-":
+        word = words[k]
+        k += 1
+        if word == "--":
+            break
+        for j in range(1, len(word)):
+            if word[j] in _MAPFILE_VALUE:
+                if word[j + 1 :] or _value_attached(word, j):
+                    value = (word[j + 1 :], _source(word)[j + 1 :])
+                elif k < len(words):
+                    value = (words[k], _source(words[k]))
+                    k += 1
+                else:
+                    break
+                if word[j] == "C":
+                    out.append(value)
+                break
+    return out
+
+
 def _nested(core: list[str]) -> str | None:
-    """The command line a shell stage runs: `bash|fish|csh -c STR`, `pwsh
-    [-Command] STR`, `cmd /c|/k|/r STR`, `eval STR`, `wsl [flags] [--|-e] CMD`."""
-    name, rest = command_name(core[0]), core[1:]
+    """The command line a stage runs, as written (_source): `bash|fish|csh -c
+    STR`, `pwsh [-Command] STR`, `cmd /c|/k|/r STR`, `eval STR`, `wsl [flags]
+    [--|-e] CMD`, and the -C callbacks of mapfile and readarray, a line each."""
+    if command_name(core[0]) in _MAPFILE:
+        return "\n".join(source for _, source in _callbacks(core)) or None
+    words = [_source(t) for t in core]
+    name, rest = command_name(words[0]), words[1:]
     if name in _POSIX_SHELLS:
         for k, word in enumerate(rest):
             if _SHELL_C_FLAG.fullmatch(word):
@@ -859,7 +945,7 @@ def _script_pipelines(script, depth: int, literal) -> list:
                 for w in st.herestrings:
                     inner.append(_Scope(_pipelines(w.src, depth + 1)))
         for core, _, _ in stages:
-            line = _nested([_source(t) for t in core])
+            line = _nested(core)
             if line:
                 if core.replace:
                     # xargs fills its replace string in at run time
@@ -1319,12 +1405,14 @@ def _name_args(tokens: list[str], utility: str, full: bool) -> tuple[list[str], 
     """The path candidates and the flag words of a stage, for the name rule.
     A print or test command (echo, Test-Path, ...) contributes only its
     redirection targets unless `full`, and read, mapfile and readarray only
-    those and the words their substitutions print; a content search's
-    pattern text contributes nothing."""
+    those, the words their substitutions print and a mapfile or readarray
+    -C callback (_callbacks); a content search's pattern text contributes
+    nothing."""
     if utility in _REDIRECT_ONLY and not full:
         return [t for t in tokens[1:] if isinstance(t, _Redir)], []
     if utility in _STDIN_READERS:
-        return [t for t in tokens[1:] if isinstance(t, _Redir) or type(t) is str], []
+        callbacks = [text for text, _ in _callbacks(tokens)] if utility in _MAPFILE else []
+        return [t for t in tokens[1:] if isinstance(t, _Redir) or type(t) is str] + callbacks, []
     skip = _pattern_indices(tokens, utility)
     args = [t for i, t in enumerate(tokens) if i and i not in skip]
     return [c for t in args for c in _path_candidates(t)], [t for t in args if t.startswith("-")]
@@ -1479,13 +1567,27 @@ def _lists_cwd(tokens: list[str], utility: str) -> bool:
     return not _operands([t for t in tokens if not isinstance(t, _Redir)], utility)
 
 
-def _utility(core: list[str]) -> str:
+def _utility(core: _Core) -> str:
     """The command name of a stage. A stage that runs no command gets a
     fixed label, never its target's name: _REDIRECTED when it reads an input
-    redirection (`{ cat; } < x`, `exec < x`), else _TARGET (`> x`)."""
+    redirection (`{ cat; } < x`, `exec < x`), else _TARGET (`> x`); a match
+    in it is reported by the word that matched (_commandless_labels)."""
     if isinstance(core[0], _Redir):
-        return _REDIRECTED if any(isinstance(t, _Input) for t in core) else _TARGET
+        return _REDIRECTED if core.has_input else _TARGET
     return command_name(core[0])
+
+
+def _commandless_labels(core: list[str]) -> dict:
+    """For a stage that runs no command, the fixed label of each path
+    candidate by the word it comes from, the first one winning: _REDIRECTED
+    for the input redirection it reads, _TARGET for another redirection
+    target, _COMPUTED for a word a substitution prints or a ${...} operand."""
+    labels: dict = {}
+    for t in core:
+        label = _REDIRECTED if isinstance(t, _Input) else _TARGET if isinstance(t, _Redir) else _COMPUTED
+        for c in (t, *_path_candidates(t)):
+            labels.setdefault(c, label)
+    return labels
 
 
 def _reader(core: _Core, utility: str) -> str | None:
@@ -1493,15 +1595,15 @@ def _reader(core: _Core, utility: str) -> str | None:
     a reading or listing utility, a redirection with no command
     (_REDIRECTED), or read, mapfile or readarray holding an input
     redirection (`read x < f`), reports its utility; an xargs stage holding
-    an input redirection or an -a file reports "xargs", which reads the file
-    and gives its words to the command it runs, or echoes them with none
-    (`xargs echo < x`, `xargs -a x printf '%s'`, `xargs < x`)."""
+    an input redirection or an -a file reports "xargs" (_path_name), which
+    reads the file and gives its words to the command it runs, or echoes
+    them with none (`xargs echo < x`, `xargs -a x printf '%s'`, `xargs < x`)."""
     if utility in _READERS or utility is _REDIRECTED:
         return utility
-    if utility in _STDIN_READERS and any(isinstance(t, _Input) for t in core):
+    if utility in _STDIN_READERS and core.has_input:
         return utility
-    if core.xargs and any(isinstance(t, _Input) for t in core):
-        return "xargs"
+    if core.xargs and core.has_input:
+        return _path_name("xargs", core.xargs)
     return None
 
 
@@ -1550,16 +1652,18 @@ def _matches_dump_command(command: str, cwd: str | None = None) -> str | None:
     path anywhere in its pipeline or recurses from, at or under one, else
     None. The match is the label of the stage that reads, lists or walks
     the vault path (the pipeline's reader for a stage that reads nothing):
-    _COMPUTED for a command word known only at run time, _REDIRECTED for a
-    redirection with no command, _PIPED for a stage beside one that is the
-    only reader, "xargs" for a file xargs reads, and _TARGET or _RUNS for a
-    redirection target or a command word under a vault (by location too,
-    in a pipeline that reads nothing), never that word's name. A command
-    the check cannot follow gets a marker of its own: _NESTED (nesting
-    depth), _BRACES (brace expansion), _DIRS (the base caps) or _UNRESOLVED
-    (an unknown working directory). Substitutions and nested shells are
-    walked, and every path is resolved against every directory the command
-    may run in (see module docstring)."""
+    _COMPUTED for a command word known only at run time, _REDIRECTED,
+    _TARGET or _COMPUTED for a stage with no command, by the word that
+    matched, _PIPED for a stage beside one that is the only reader, "xargs"
+    for a file xargs reads, and for a name read from a command word that is
+    a path (_PathName, settled at the end) _RUNS when that file is at or
+    under a vault and _BY_PATH when the check cannot place it, never that
+    word's name; a command word under a vault by name is _RUNS too. A
+    command the check cannot follow gets a marker of its own: _NESTED
+    (nesting depth), _BRACES (brace expansion), _DIRS (the base caps) or
+    _UNRESOLVED (an unknown working directory). Substitutions and nested
+    shells are walked, and every path is resolved against every directory
+    the command may run in (see module docstring)."""
     try:
         readings = _pipelines(command)
     except NestingLimit:
@@ -1612,29 +1716,46 @@ def _matches_dump_command(command: str, cwd: str | None = None) -> str | None:
             found_bases = _bases(per_reading, start)
         return found_bases
 
-    def runs_in_vault(word) -> bool:
-        """A command word that is a path (`./x`, `sub/vault/x`; a bare name
-        is looked up on PATH) at or under a vault from the cwd or from
-        another directory the command may run in, as far as the check knows
-        them (not a run-time one, nor past the caps)."""
+    def load_vaults() -> list:
+        """The vault directories, read once (vg.vault_dirs reads .env or its cache)."""
         nonlocal vaults
-        if isinstance(word, _Redir) or ("/" not in word and "\\" not in word):
-            return False
         if vaults is None:
             vaults = vg.vault_dirs()
-        if not vaults:
+        return vaults
+
+    def place(word) -> bool | None:
+        """Whether a command word that is a path (_PathName.word) is at or
+        under a vault: True from the cwd or another directory the command may
+        run in, None when the check cannot follow them all (past the base
+        caps or MAX_BASE_COST, a cd to a run-time directory, a path under ~-
+        or a stack entry), else False."""
+        if not load_vaults():
             return False
+        relative = not _ABSOLUTE.match(word)
+        found, capped = bases() if relative else ([start], False)
         try:
-            return any(inside(word, base) for base in ([start] if _ABSOLUTE.match(word) else bases()[0]))
+            if any(inside(word, base) for base in found):
+                return True
         except _TooManyDirs:
-            return False
+            return None
+        return None if relative and (capped or unknown or _TILDE_UNKNOWN.match(word)) else False
+
+    def settle(match):
+        """The match as reported: a name read from a command word that is a
+        path (_PathName) is _RUNS when that file is at or under a vault,
+        _BY_PATH when the check cannot place it, else the plain name."""
+        if not isinstance(match, _PathName):
+            return match
+        placed = place(match.word)
+        return _RUNS if placed else _BY_PATH if placed is None else str(match)
 
     def local(pipeline) -> tuple:
         """(match, rest) for one pipeline: the name rule, then the location
         rule from the cwd, which also settles every absolute path. `rest`
         holds what the other bases still have to check, or is None."""
-        nonlocal vg, vaults
-        utilities = [_utility(core) for core, _, _ in pipeline]
+        nonlocal vg
+        # A name read from a command word that is a path is a _PathName.
+        utilities = [_path_name(_utility(core), core[0]) for core, _, _ in pipeline]
         readers = [_reader(core, u) for (core, _, _), u in zip(pipeline, utilities)]
         # `hit` is the pipeline's reader, which a stage that reads nothing may
         # feed. A commandless input redirection reads only its own file.
@@ -1650,7 +1771,7 @@ def _matches_dump_command(command: str, cwd: str | None = None) -> str | None:
             hit = _PIPED
         # The name rule needs the text "vault" in some word, as parsed (an
         # escape or a brace can split it in the raw command).
-        if not hit and not any("vault" in t.lower() for core, _, _ in pipeline for t in core):
+        if not hit and not any("vault" in t.lower() for core, _, _ in pipeline for t in (*core, *core.skipped)):
             return None, None
         if vg is None:
             # vault_guard holds the one definition of "a vault path". It is
@@ -1668,9 +1789,9 @@ def _matches_dump_command(command: str, cwd: str | None = None) -> str | None:
         # time). A stage that reads nothing is checked for the pipeline's
         # reader, which it may feed, and reported by it (_PIPED when the only
         # reader is a commandless input redirection): its own command word
-        # may be a file under a vault. A word under the vault, by name or (a
-        # command word in a pipeline that reads nothing) by location, is
-        # reported by a fixed label, never by its own name.
+        # may be a file under a vault. A word under the vault by name is
+        # reported by a fixed label, and a name read from a command word that
+        # is a path is settled once the match is known (settle).
         feeds = any(via_xargs for _, via_xargs, _ in pipeline)
         owns = [reader or (_COMPUTED if computed else None) for (_, _, computed), reader in zip(pipeline, readers)]
         labels = [own or hit or u or _COMPUTED for own, u in zip(owns, utilities)]
@@ -1683,27 +1804,32 @@ def _matches_dump_command(command: str, cwd: str | None = None) -> str | None:
         for (core, _, computed), utility, own, label in zip(pipeline, utilities, owns, labels):
             if utility in _CD and not hit:
                 continue
-            # Running a file under a vault (./private_vault/run.sh) is a read.
+            # A stage that runs no command is reported by the word that matched.
+            commandless = isinstance(core[0], _Redir)
+            by_word, default = (_commandless_labels(core), _COMPUTED) if commandless else ({}, label)
+            # Running a file under a vault (./private_vault/run.sh) is a read,
+            # named like a wrapper, xargs or a keyword too (./private_vault/sudo).
             if vg.names_vault_operand(core[0]):
-                if isinstance(core[0], _Redir):
-                    return utility, None
+                if commandless:
+                    return by_word[core[0]], None
                 return (own if own in (_COMPUTED, "xargs") else _RUNS), None
+            if any(vg.names_vault_operand(w) for w in core.skipped):
+                return _RUNS, None
             candidates, flags = _name_args(core, utility, full=bool(hit))
-            if any(vg.names_vault_operand(c) for c in (*candidates, *flags)):
-                return (_RUNS if not hit and runs_in_vault(core[0]) else label), None
-            # After a computed command word, the next word may be an operand.
-            for c in (_path_candidates(core[0]) if computed else []) + candidates:
-                named.setdefault(c, label)
+            matched = next((c for c in (*candidates, *flags) if vg.names_vault_operand(c)), None)
+            if matched is not None:
+                return by_word.get(matched, default), None
+            # After a computed command word, the next word may be an operand;
+            # a stage with no command is checked for the input it reads first.
+            first = _path_candidates(core[0]) if computed or isinstance(core[0], _Input) else []
+            for c in first + candidates:
+                named.setdefault(c, by_word.get(c, default))
             if feeds or own:
                 operands = _path_operands(core, utility, computed)
                 reads += operands
                 for c in operands:
-                    read_by.setdefault(c, label)
-        if not hit:
-            return None, None
-        if vaults is None:
-            vaults = vg.vault_dirs()  # reads .env (or its cache)
-        if not vaults:
+                    read_by.setdefault(c, by_word.get(c, default))
+        if not hit or not load_vaults():
             return None, None
         # Stages that run their own operands; an xargs stage gets them on stdin.
         direct = [(core, u, label) for (core, via_xargs, _), u, label in zip(pipeline, utilities, labels) if not via_xargs]
@@ -1751,16 +1877,16 @@ def _matches_dump_command(command: str, cwd: str | None = None) -> str | None:
     for pipeline in _flatten(readings):
         match, rest = local(pipeline)
         if match:
-            return match
+            return settle(match)
         if rest:
             pending.append(rest)
     found, capped = bases() if pending else ([], False)
     try:
         match = next((m for m in (elsewhere(rest, found) for rest in pending) if m), None)
-        if match:
-            return match
     except _TooManyDirs:
-        capped = True
+        match, capped = None, True
+    if match:
+        return settle(match)
     if any(unresolved(rest) for rest in pending):
         return _UNRESOLVED
     return _DIRS if capped else None
@@ -1768,10 +1894,10 @@ def _matches_dump_command(command: str, cwd: str | None = None) -> str | None:
 
 def evaluate(data) -> str | None:
     """The match for a shell call, else None: a utility name (or a fixed
-    label: _COMPUTED, _REDIRECTED, _PIPED, _TARGET, _RUNS) for a vault read, or a
-    marker for a command the check cannot follow (_NESTED, _BRACES, _DIRS,
-    _UNRESOLVED; see reason). An unusable payload is allowed through, as an
-    unparseable one is."""
+    label: _COMPUTED, _REDIRECTED, _PIPED, _TARGET, _RUNS, _BY_PATH) for a
+    vault read, or a marker for a command the check cannot follow (_NESTED,
+    _BRACES, _DIRS, _UNRESOLVED; see reason). An unusable payload is allowed
+    through, as an unparseable one is."""
     tool_input = data.get("tool_input") if isinstance(data, dict) else None
     command = tool_input.get("command", "") if isinstance(tool_input, dict) else ""
     if not isinstance(command, str) or not command:
@@ -1831,6 +1957,11 @@ def reason(matched_utility: str) -> str:
         what = f"this command runs a file under a vault ({vault}), which may put vault content into this transcript."
     elif matched_utility is _PIPED:
         what = f"a command in a pipeline that reads an input redirection names a vault path ({vault})."
+    elif matched_utility in _STDIN_READERS:
+        what = (
+            f"'{matched_utility}' in a pipeline that names or reads a vault path ({vault}): read, mapfile "
+            "and readarray load a file into variables, which a later command may print into this transcript."
+        )
     else:
         what = (
             f"'{matched_utility}' against a vault path ({vault}, named, or reached by a "

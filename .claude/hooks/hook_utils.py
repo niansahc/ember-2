@@ -892,6 +892,14 @@ class _ShellParser:
         ansi = False  # the open ' quote is a $'...' string, where \ escapes
         parens = 0
         cases = 0  # open `case` commands: a bare ) ends a pattern there
+        # The last word read in command position, and the last reserved word.
+        # As in Bash, a word is in command position at the start, after an
+        # operator other than a redirection, or right after a reserved word
+        # (`then case`, `esac esac`), never after an argument (`echo done
+        # case`). Reserved: a KEYWORDS word or `time` in command position, the
+        # -p of that `time`, and `do` as the third word of `for NAME` or
+        # `select NAME` (`for x do case ...`).
+        command = reserved = None
 
         def cur() -> _WordBuilder:
             nonlocal word
@@ -903,18 +911,25 @@ class _ShellParser:
             cur().add("/" if ch == "\\" else ch, quote, literal)
 
         def flush() -> None:
-            nonlocal word, cases
+            nonlocal word, cases, command, reserved
             if word is not None:
                 done = word.finish(self.i, quote is not None)
                 prev = tokens[-1] if tokens else None
-                starts = prev is None or (isinstance(prev, str) and "<" not in prev and ">" not in prev) or (
-                    isinstance(prev, Word) and prev.text in KEYWORDS
-                )
-                if starts and done.text == done.bare and not done.subs:
-                    if done.text == "case":
-                        cases += 1
-                    elif done.text == "esac" and cases:
-                        cases -= 1
+                starts = prev is None or (isinstance(prev, str) and "<" not in prev and ">" not in prev) or prev is reserved
+                if done.text == done.bare and not done.subs:
+                    if starts:
+                        if done.text == "case":
+                            cases += 1
+                        elif done.text == "esac" and cases:
+                            cases -= 1
+                    if (starts and (done.text in KEYWORDS or done.text == "time")) or (
+                        done.text == "-p" and prev is reserved and prev.text == "time"
+                    ):
+                        reserved = done
+                    elif done.text == "do" and len(tokens) > 1 and tokens[-2] is command and command.text in ("for", "select"):
+                        reserved = done
+                    if starts:
+                        command = done
                 tokens.append(done)
             word = None
 
@@ -1050,7 +1065,12 @@ def parse_shell(command: str, flavor: str = "bash", depth: int = 0, backslash_li
     to its own closing brace, its substitutions parsed and its operand kept
     (Word.params); a backtick body ends at the first unescaped backtick and
     is parsed on its own; the ) of a case pattern in $(...) does not close
-    it, while an `esac` read up to a ) (`;; esac)`) ends the case first.
+    it, while an `esac` read up to a ) (`;; esac)`) ends the case first. A
+    `case` or `esac` counts only where Bash reads a reserved word: in
+    command position, which a word is at the start, after an operator other
+    than a redirection, or after a reserved word (KEYWORDS, `time` and its
+    -p in command position, and `do` after `for NAME` or `select NAME`), so
+    `then case` and `time case` open one and `echo esac case` none.
     Unquoted digits right before < or > (`2>/dev/null`) are the
     redirection's file descriptor, not a word. With `backslash_literal`
     every backslash is a path separator
@@ -1297,7 +1317,8 @@ def output_words(script: Script, level: int, literal=frozenset(), budget=None) -
 # command_start and secret_dump_guard._core; a brace never reaches them,
 # since the parser makes { and } separators. Not case, select, for or
 # function: the word after them is a subject, a variable or a name, not a
-# command; nor `in`, which opens no command.
+# command; nor `in`, which opens no command. The parser reads one as a
+# reserved word only in command position (`echo done case` holds none).
 KEYWORDS = frozenset({"if", "then", "else", "elif", "fi", "do", "done", "esac", "while", "until", "!"})
 # The wrappers that run the next word as the command, with the flags of each
 # that take a value (GNU and sudo 1.9 options), read by wrapper_options. One

@@ -1590,10 +1590,11 @@ def test_past_the_check_cost_the_command_is_denied(sub_vault, monkeypatch):
 def test_a_deep_base_costs_more_than_a_shallow_one(sub_vault):
     """realpath walks every component, so a check against a 255-deep base
     costs about 255 times one against the cwd's child, and the budget stops
-    such a chain: it is denied, in a time bounded by the 20-deep control
-    measured before and after it (11 to 15 times that control here, 44 with
-    no budget), so load on the machine slows the bound too. Control: the
-    20-deep chain with the same reads is checked and allowed."""
+    such a chain: it is denied in under max(3.0 s, 30 x the slower of the
+    20-deep control runs before and after it), so load on the machine slows
+    the bound too (10 to 15 times that control here, about 90 with no
+    budget). Control: the 20-deep chain with the same reads is checked and
+    allowed."""
     cwd = str(sub_vault)
     shallow, deep = "cd a;" * 20 + " cat x y z w", "cd a;" * 255 + " cat x y z w"
 
@@ -1609,6 +1610,18 @@ def test_a_deep_base_costs_more_than_a_shallow_one(sub_vault):
     assert before_hit is None and after_hit is None
     bound = max(3.0, 30 * max(before, after))
     assert elapsed < bound, f"took {elapsed:.2f} s, bound {bound:.2f} s"
+
+
+def test_the_cost_budget_is_what_stops_a_deep_chain(sub_vault, monkeypatch):
+    """The base-cap deny reason names all three caps, so a verdict cannot
+    show which one fired. The 255-deep chain is under the directory and move
+    caps: with both lifted it is still denied, by the cost budget. Control:
+    with the caps lifted, the 20-deep chain with the same reads is allowed."""
+    cwd = str(sub_vault)
+    monkeypatch.setattr(guard, "MAX_BASES", 10**9)
+    monkeypatch.setattr(guard, "MAX_BASE_STEPS", 10**9)
+    assert isinstance(guard._matches_dump_command("cd a;" * 255 + " cat x y z w", cwd), guard._DirsTooMany)
+    assert guard._matches_dump_command("cd a;" * 20 + " cat x y z w", cwd) is None
 
 
 def test_base_directory_denies_through_the_hook_process(sub_vault):
@@ -1692,9 +1705,10 @@ def test_a_herestring_is_input_for_a_script_file(sub_vault, allowed, denied):
 # --- a walk that starts in a vault -------------------------------------------
 # A recursive search with no root walks its working directory, so from inside
 # the vault (sub/vault) it reads the vault, .gitignore or not. grep reads a
-# cluster as getopt does: an r or R before its first value letter recurses,
-# digits included (-NUM is an option of its own: -2r, -rnC3). No word of these
-# is a relative path, which would resolve into the vault on its own; find's
+# cluster as getopt does: an r or R before its first value letter recurses
+# (-rnC3, whose -C takes the 3), digits included (-NUM is an option of its
+# own: -2r). No word of these is a relative path, which would resolve into
+# the vault on its own; find's
 # file is an absolute path beside the vault ({root}: the project). Control: the
 # same search from sub/src, beside it.
 ROOTLESS_SEARCH = [
@@ -1940,6 +1954,86 @@ def test_a_command_xargs_runs_reads_no_path_of_its_own(sub_vault):
     assert isinstance(guard._matches_dump_command(f"cd $X; xargs -a {root}/sub/src/f nice cat f", cwd), guard._UnknownDir)
 
 
+# (command, match): an -a or --arg-file value given by a substitution, a word
+# of its own or attached (-a$(...), -0a$(...)), names the files the words it
+# prints name, and xargs reads them whatever command it runs. An attached one
+# is the flag's own value, so the next word stays the command. Control: the
+# same beside the vault.
+XARGS_COMPUTED_FILE = [
+    ("xargs -a $(echo sub/vault/f) echo", "xargs"),
+    ("xargs -a $(echo sub/vault/f)", "xargs"),
+    ("xargs --arg-file=$(echo sub/vault/f) echo", "xargs"),
+    ("xargs -a `echo sub/vault/f` echo", "xargs"),
+    ("xargs -a$(echo sub/vault/f) printf %s", "xargs"),
+    ("xargs -a$(echo sub/src/f) cat sub/vault/f", "cat"),
+    ("xargs -0a$(echo sub/src/f) cat sub/vault/f", "cat"),
+]
+
+
+@pytest.mark.parametrize("command, match", XARGS_COMPUTED_FILE)
+def test_xargs_reads_an_arg_file_a_substitution_names(sub_vault, command, match):
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command(command, cwd) == match
+    assert guard._matches_dump_command(command.replace("sub/vault", "sub/src"), cwd) is None
+
+
+def test_an_unknown_cd_makes_a_computed_arg_file_unknown(sub_vault):
+    """An -a file a substitution names is a read path known only at run time,
+    as a reader's substitution operand is (`cd $X; cat $(echo f)`): after a
+    cd to a run-time directory it is an unknown read, whatever it prints.
+    Controls: the same commands with no such cd are allowed, and so is a
+    literal absolute -a file after it."""
+    cwd = str(sub_vault)
+    root = sub_vault.as_posix()
+    for command in (
+        "xargs -a $(echo f) echo",
+        f"xargs -a $(echo {root}/sub/src/f) echo",
+        f"xargs --arg-file $(echo {root}/sub/src/f) echo",
+        f"xargs -a$(echo {root}/sub/src/f) cat {root}/sub/src/f",
+    ):
+        assert isinstance(guard._matches_dump_command(f"cd $X; {command}", cwd), guard._UnknownDir), command
+        assert guard._matches_dump_command(command, cwd) is None, command
+    assert guard._matches_dump_command(f"cd $X; xargs -a {root}/sub/src/f echo", cwd) is None
+
+
+# (deny, allow): read, mapfile and readarray read their input redirection into
+# variables a later command prints (`read x < f; echo "$x"`), an fd of their
+# own included (`read -u 3 x 3< f`).
+STDIN_READS = [
+    ("read x < sub/vault/f", "read x < sub/src/f"),
+    ("read x < sub/vault/f; echo $x", "read x < sub/src/f; echo $x"),
+    ("IFS= read -r x < sub/vault/f", "IFS= read -r x < sub/src/f"),
+    ("command read x < sub/vault/f", "command read x < sub/src/f"),
+    ("read -u 3 x 3< sub/vault/f", "read -u 3 x 3< sub/src/f"),
+    ("mapfile a < sub/vault/f", "mapfile a < sub/src/f"),
+    ("mapfile -t a < sub/vault/f", "mapfile -t a < sub/src/f"),
+    ("readarray a < sub/vault/f", "readarray a < sub/src/f"),
+]
+
+
+@pytest.mark.parametrize("denied, allowed", STDIN_READS)
+def test_a_builtin_reading_its_input_redirection_is_a_read(sub_vault, denied, allowed):
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command(denied, cwd) in ("read", "mapfile", "readarray")
+    assert guard._matches_dump_command(allowed, cwd) is None
+
+
+def test_the_words_of_a_stdin_builtin_are_not_paths(sub_vault):
+    """read's own words are variable names and options, so from inside the
+    vault or after a cd into it they are not reads. Controls: its input
+    redirection is, relative from inside the vault and after a cd to a
+    run-time directory too."""
+    cwd = str(sub_vault)
+    root = sub_vault.as_posix()
+    inside = str(sub_vault / "sub" / "vault")
+    assert guard._matches_dump_command("read x", inside) is None
+    assert guard._matches_dump_command(f"read -r line < {root}/sub/src/f", inside) is None
+    assert guard._matches_dump_command(f"cd sub/vault; mapfile -t lines < {root}/sub/src/f", cwd) is None
+    assert guard._matches_dump_command(f"cd $X; read x < {root}/sub/src/f", cwd) is None
+    assert guard._matches_dump_command("read x < f", inside) == "read"
+    assert isinstance(guard._matches_dump_command("cd $X; read x < f", cwd), guard._UnknownDir)
+
+
 # (deny, allow): an input redirection on a group, a compound (esac ends one
 # as fi and done do) or exec is read by the commands in it or after it,
 # whatever its target is named: a target named like a keyword, a wrapper or an
@@ -1996,6 +2090,51 @@ def test_case_select_and_function_are_not_keywords(sub_vault):
     assert not {"case", "in", "select", "for", "function"} & guard_utils.KEYWORDS
     root = sub_vault.as_posix()
     assert guard._matches_dump_command(f'cd $X; case "$1" in a) cat {root}/sub/src/f;; esac', str(sub_vault)) is None
+
+
+# --- reserved words: a keyword opens a command only where Bash reads one -----
+# The parser counts the `case` commands open in a $(...) body, so that the ) of
+# a pattern does not close it. A keyword that is an argument (`echo esac case`)
+# is a plain word, so the `case` after it opens nothing: counted, it would turn
+# the ) that closes the substitution into a pattern's, and leave the rest of a
+# quoted command unchecked. Control: the same command beside the vault.
+KEYWORD_ARGUMENTS = [f'echo "$(grep {kw} case)" && cat sub/vault/f' for kw in sorted(guard_utils.KEYWORDS)] + [
+    'echo "$(echo esac case)" ; cat sub/vault/f',
+    'echo "$(echo esac case)" && ls -R sub/vault',
+    'x="$(echo esac case)"; cat sub/vault/f',
+    'git commit -m "$(echo handle the esac case)" ; cat sub/vault/f',
+]
+
+
+@pytest.mark.parametrize("command", KEYWORD_ARGUMENTS)
+def test_a_keyword_argument_opens_no_case(sub_vault, command):
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command(command, cwd)
+    assert guard._matches_dump_command(command.replace("sub/vault", "sub/src"), cwd) is None
+
+
+# A case after a reserved word is counted, so the ) of its pattern does not
+# close the substitution and the read in its body is checked: after a keyword
+# in command position (nested cases closed by `esac esac` included), after
+# `do` as the third word of `for NAME` or `select NAME`, and after `time` or
+# `time -p`, which Bash reads as reserved words too. Control: the same command
+# beside the vault.
+RESERVED_CASE = [
+    'echo "$(case a in a) case b in b) echo x;; esac esac)" ; cat sub/vault/f',
+    'echo "$(if true; then case x in x) cat sub/vault/f;; esac; fi)"',
+    'echo "$(! case x in x) cat sub/vault/f;; esac)"',
+    'echo "$(for x do case $x in x) cat sub/vault/f;; esac; done)"',
+    'echo "$(select x in a; do case $x in a) cat sub/vault/f;; esac; done)"',
+    'echo "$(time case x in x) cat sub/vault/f;; esac)"',
+    'echo "$(time -p case x in x) cat sub/vault/f;; esac)"',
+]
+
+
+@pytest.mark.parametrize("command", RESERVED_CASE)
+def test_a_case_after_a_reserved_word_is_counted(sub_vault, command):
+    cwd = str(sub_vault)
+    assert guard._matches_dump_command(command, cwd) == "cat"
+    assert guard._matches_dump_command(command.replace("sub/vault", "sub/src"), cwd) is None
 
 
 # --- after an unknown cd: the files a stage reads, and only those -------------
@@ -2118,20 +2257,71 @@ def test_the_unknown_directory_reason_names_every_trigger(sub_vault):
 
 def test_a_match_under_the_vault_is_reported_by_a_fixed_label(hermetic_hook_project):
     """A redirection target or a command word under the vault is reported by
-    a fixed label, and a read xargs makes by "xargs", never by the word's
-    own name (a vault entry's). Control: a real command keeps its name."""
+    a fixed label, the object reason() tells apart by identity, and a read
+    xargs makes by "xargs", never by the word's own name (a vault entry's).
+    Control: a real command keeps its name."""
     cwd = str(hermetic_hook_project)
     for command, label in (
         ("> private_vault/memory/rec.json", guard._TARGET),
         ("> a > private_vault/memory/rec.json", guard._TARGET),
         ("./private_vault/memory/rec.json", guard._RUNS),
-        ("xargs ./private_vault/memory/rec.json < src/list", "xargs"),
     ):
-        hit = guard._matches_dump_command(command, cwd)
-        assert hit == label, command
-        assert "rec.json" not in guard.reason(hit), command
+        assert guard._matches_dump_command(command, cwd) is label, command
+    assert guard._matches_dump_command("xargs ./private_vault/memory/rec.json < src/list", cwd) == "xargs"
     assert guard._matches_dump_command("echo x > private_vault/memory/rec.json", cwd) == "echo"
     assert guard._matches_dump_command("cat private_vault/memory/rec.json", cwd) == "cat"
+
+
+# (command, match): a vault path is reported by the stage that reads, lists or
+# walks it, not by a reader elsewhere in the pipeline: a command word under
+# the vault by _RUNS, a path by its own stage's reader. A stage that reads
+# nothing (here one whose words xargs gives a reader) is reported by the
+# pipeline's reader, a computed command word by _COMPUTED, and a commandless
+# input redirection by _REDIRECTED.
+STAGE_MATCHES = [
+    ("{ cat; } < src/a | ./private_vault/X.sh", "_RUNS"),
+    ("cat < src/a | ./private_vault/X.sh", "_RUNS"),
+    ("{ cat; } < src/a | cat private_vault/memory/rec.json", "cat"),
+    ("{ cat; } < private_vault/a | cat src/a", "_REDIRECTED"),
+    ("echo private_vault/a.json | xargs cat", "cat"),
+    ("$(echo cat) private_vault/a", "_COMPUTED"),
+]
+
+
+@pytest.mark.parametrize("command, match", STAGE_MATCHES)
+def test_a_name_match_is_reported_by_its_own_stage(hermetic_hook_project, command, match):
+    expected = getattr(guard, match) if match.startswith("_") else match
+    assert guard._matches_dump_command(command, str(hermetic_hook_project)) == expected
+
+
+# The same by location, from the cwd and from another base: the stage whose
+# path, cwd listing or walk reaches the configured vault.
+LOCATION_STAGE_MATCHES = [
+    ("{ cat; } < src/a | cat sub/vault/f", "cat"),
+    ("cd sub; { cat; } < src/a | cat vault/f", "cat"),
+    ("cat src/a | grep -r k sub/vault", "grep"),
+    ("{ cat; } < src/a | ls sub/vault", "ls"),
+    ("cd sub/vault; { cat; } < ../src/a | ls", "ls"),
+    ("{ cat; } < sub/vault/f | cat src/a", "_REDIRECTED"),
+    ("echo sub/vault/f | xargs cat", "cat"),
+]
+
+
+@pytest.mark.parametrize("command, match", LOCATION_STAGE_MATCHES)
+def test_a_location_match_is_reported_by_its_own_stage(sub_vault, command, match):
+    expected = getattr(guard, match) if match.startswith("_") else match
+    assert guard._matches_dump_command(command, str(sub_vault)) == expected
+
+
+def test_a_stage_that_reads_nothing_keeps_the_readers_label(sub_vault):
+    """A stage that does not read is checked for the reader in its pipeline,
+    which it may feed, and is reported by that reader: its own command word
+    can be a file under the vault (`cd vault; ./x y | cat`), whose name a
+    reason must not repeat. Control: with no reader, nothing matches."""
+    cwd = str(sub_vault)
+    hit = guard._matches_dump_command("cd sub/vault; ./entryname x | cat", cwd)
+    assert hit == "cat" and "entryname" not in guard.reason(hit)
+    assert guard._matches_dump_command("cd sub/vault; ./entryname x", cwd) is None
 
 
 def test_the_read_reason_covers_a_walk_at_or_under_the_vault(sub_vault):

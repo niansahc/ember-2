@@ -408,7 +408,7 @@ def test_a_brace_flood_is_expanded_to_its_last_word_within_the_bound(in_repo_vau
 # (command, secret_dump_guard's verdict): four-cds-distinct-roots is a read,
 # since its roots do not exist and so add the cwd, an ancestor of the vault;
 # env_guard allows them all. K: the largest ratio measured was 11.75 (the
-# 255-deep budget test below, 12 processes).
+# 255-deep chain of deep-chain-few-paths, 12 processes).
 _CD_FLOODS = {
     "per-reading": ("cd sub\\x; cat a; " * 900, _DIRS),
     "distinct-chain": ("".join(f"cd d{k}; " for k in range(1500)) + "cat a", _DIRS),
@@ -439,23 +439,19 @@ def test_hook_process_checks_a_cd_flood_in_time(guard, name, in_repo_vault_proje
     _assert_verdict(result, denied if guard == "secret_dump_guard.py" else None)
 
 
-def test_a_cd_flood_is_denied_by_the_base_caps_in_time(in_repo_vault_project):
-    """Control for the test above: the per-reading flood is really checked.
-    It is denied with the base-cap reason, in time, and its first ten
-    repeats, under the caps, are checked and allowed."""
-    unit = "cd sub\\x; cat a; "
-    payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=unit * 900)
-    _assert_verdict(_run_in_time("secret_dump_guard.py", payload, in_repo_vault_project, _K_CD), _DIRS)
-    payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=unit * 10)
+def test_the_per_reading_flood_under_the_caps_is_allowed(in_repo_vault_project):
+    """Control for the per-reading row above: its first ten repeats, under
+    the base caps, are checked and allowed, so the row's deny is the caps'."""
+    payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command="cd sub\\x; cat a; " * 10)
     _assert_verdict(run_hook("secret_dump_guard.py", payload, cwd=in_repo_vault_project), None)
 
 
-def test_a_deep_cd_chain_is_stopped_by_the_cost_budget_in_time(in_repo_vault_project):
-    """Control for the deep-chain floods: the 255-deep chain is under the
-    directory cap and is denied by the cost budget, in time; the same reads
-    after a 20-deep chain (_CONTROL) are checked and allowed."""
-    payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command="cd a;" * 255 + " cat x y z w")
-    _assert_verdict(_run_in_time("secret_dump_guard.py", payload, in_repo_vault_project, _K_CD), "costing over")
+def test_the_deep_chain_reads_after_a_20_deep_chain_are_allowed(in_repo_vault_project):
+    """Control for the deep-chain rows above: the same reads after a 20-deep
+    chain (_CONTROL) are checked and allowed. The base-cap reason names all
+    three caps, so the rows' verdict does not show which one fired; that the
+    cost budget stops the 255-deep chain is asserted in-process
+    (test_secret_dump_guard.py, test_the_cost_budget_is_what_stops_a_deep_chain)."""
     payload = hook_payload("Bash", cwd=str(in_repo_vault_project), command=_CONTROL)
     _assert_verdict(run_hook("secret_dump_guard.py", payload, cwd=in_repo_vault_project), None)
 

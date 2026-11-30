@@ -2324,6 +2324,80 @@ def test_a_stage_that_reads_nothing_keeps_the_readers_label(sub_vault):
     assert guard._matches_dump_command("cd sub/vault; ./entryname x", cwd) is None
 
 
+# (cwd, command): a command word that is a path under the configured vault by
+# location, in a pipeline where nothing reads, from the cwd, a cd target, a
+# wrapper's directory or a subshell's cd, relative or absolute. A reason
+# names it by _RUNS, never by its own name (a vault entry's).
+LOCATION_RUNS = [
+    ("sub/vault", "./entryname private_vault/x"),
+    ("sub/vault", "./entryname private_vault/x > out"),
+    ("sub/vault", "../vault/entryname private_vault/x"),
+    ("sub/vault", "./entryname --file=private_vault/x"),
+    ("sub/vault", "echo y | xargs ./entryname private_vault/x"),
+    ("", "sub/vault/entryname private_vault/x"),
+    ("", "{root}/sub/vault/entryname private_vault/x"),
+    ("", "cd sub/vault; ./entryname private_vault/x"),
+    ("", "cd sub; ./vault/entryname private_vault/x"),
+    ("", "pushd sub/vault; ./entryname private_vault/x"),
+    ("", "sudo -D sub/vault ./entryname private_vault/x"),
+    ("", "(cd sub/vault; ./entryname private_vault/x)"),
+]
+
+
+@pytest.mark.parametrize("where, command", LOCATION_RUNS)
+def test_a_command_word_under_the_vault_by_location_is_not_named(sub_vault, where, command):
+    hit = guard._matches_dump_command(command.format(root=sub_vault.as_posix()), str(sub_vault / where))
+    assert hit is guard._RUNS and "entryname" not in guard.reason(hit)
+
+
+# (cwd, command, match). Control: the same command words beside the vault, and
+# a bare command name (looked up on PATH, not in the cwd), keep their names.
+NAMED_COMMAND_WORDS = [
+    ("sub/src", "./entryname private_vault/x", "entryname"),
+    ("", "sub/src/entryname private_vault/x", "entryname"),
+    ("", "cd sub/src; ./entryname private_vault/x", "entryname"),
+    ("sub/vault", "entryname private_vault/x", "entryname"),
+    ("sub/vault", "git log private_vault/x", "git"),
+]
+
+
+@pytest.mark.parametrize("where, command, match", NAMED_COMMAND_WORDS)
+def test_a_command_word_beside_the_vault_keeps_its_name(sub_vault, where, command, match):
+    hit = guard._matches_dump_command(command, str(sub_vault / where))
+    assert hit == match and f"'{match}'" in guard.reason(hit)
+
+
+# (command, match): a stage that reads nothing, in a pipeline whose only reader
+# is a commandless input redirection, is reported by _PIPED, by name or by
+# location: that redirection reads its own file, so its text (_REDIRECTED)
+# would name a false cause. With another reader in the pipeline, or a computed
+# command word, that one. Control: a match in the redirection's own target
+# keeps _REDIRECTED.
+REDIRECT_ONLY = [
+    ("{ cat; } < src/a | echo private_vault/x", "_PIPED"),
+    ("(cat) < src/a | echo private_vault/x", "_PIPED"),
+    ("while read l; do echo $l; done < src/a | echo private_vault/x", "_PIPED"),
+    ("{ cat; } < src/a | git log private_vault/x", "_PIPED"),
+    ("{ cat; } < src/a | echo y > private_vault/x", "_PIPED"),
+    ("{ cat; } < src/a | echo sub/vault/f", "_PIPED"),
+    ("cd sub/vault; { cat; } < ../src/a | ./entryname private_vault/x", "_PIPED"),
+    ("{ cat; } < src/a | echo private_vault/x | wc -l", "wc"),
+    ("{ cat; } < src/a | echo private_vault/x | $X", "_COMPUTED"),
+    ("{ cat; } < sub/vault/f | echo y", "_REDIRECTED"),
+    ("{ cat; } < private_vault/x | echo y", "_REDIRECTED"),
+]
+
+
+@pytest.mark.parametrize("command, match", REDIRECT_ONLY)
+def test_a_stage_beside_a_redirect_only_reader_gets_a_fixed_label(sub_vault, command, match):
+    hit = guard._matches_dump_command(command, str(sub_vault))
+    if match.startswith("_"):
+        assert hit is getattr(guard, match)
+    else:
+        assert hit == match
+    assert ("feeds a vault file" in guard.reason(hit)) == (match == "_REDIRECTED")
+
+
 def test_the_read_reason_covers_a_walk_at_or_under_the_vault(sub_vault):
     """The read reason names a recursive search or listing that starts at,
     under or above the vault, not only one from an ancestor, and an input

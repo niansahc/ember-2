@@ -49,6 +49,7 @@ from src.memory.exchange import ExchangeRecorder, ExchangeStorageError, OUTCOME_
 from src.memory.session import get_session, list_sessions
 from src.context.service import ContextService, resolve_search_outcome
 from src.tools.web_search import NO_REPEAT_OFFER_REASONS, search_text_from
+from src.llm import generation_telemetry as telemetry
 from src.llm.adapter import LLMAdapter, StatusSignal
 from src.llm.ask_first_validator import drop_code_offer, has_first_person_marker
 # The review's refuse_redirect outcome, read from the generated reply's type.
@@ -2950,9 +2951,11 @@ def _complete_exchange(
 
                     if not is_grounded:
                         yield _status_event("refining")
+                        _before = full_reply
                         full_reply = await run_revision_pass(
                             full_reply, unsupported or "",
                         )
+                        telemetry.log_text_step("grounding_revision", _before, full_reply)
 
                 # 3.6. Coaching-frame filter - post-generation, pre-stream.
                 # Skipped on a constitutional refusal: short refusals like
@@ -2960,14 +2963,17 @@ def _complete_exchange(
                 # and get deleted, producing a blank response.
                 if not _review_refused:
                     from src.llm.coaching_filter import filter_coaching_frame
+                    _before = full_reply
                     full_reply = await _bound_off_loop(
                         _turn_vault, filter_coaching_frame,
                         full_reply, _intent_class, _is_conversational,
                     )
+                    telemetry.log_text_step("coaching_filter", _before, full_reply)
                     # Post-coaching empty check - if coaching_filter
                     # stripped the entire response (e.g. short refusal
                     # matched a closing pattern), refill immediately.
                     if not full_reply or not full_reply.strip():
+                        telemetry.log_text_step("coaching_empty_refill", full_reply, "")
                         full_reply = (
                             "I had trouble generating a response to that. "
                             "Try rephrasing, or let me know what you're "
@@ -2990,6 +2996,7 @@ def _complete_exchange(
                     _turn_vault, _run_postgen,
                     full_reply, review_refused=_review_refused,
                 )
+                telemetry.log_text_step("postgen_pipeline", full_reply, _postgen.reply)
                 full_reply = _postgen.reply
                 # When the post-gen pipeline substituted the response
                 # (ask-first or web-refusal), the vault badge is stale -
@@ -3006,6 +3013,7 @@ def _complete_exchange(
                 # zeroed the response. UAT-015: blank responses must
                 # never reach the client.
                 if not full_reply or not full_reply.strip():
+                    telemetry.log_text_step("final_empty_guard", full_reply, "")
                     full_reply = (
                         "I had trouble generating a response to that. "
                         "Try rephrasing, or let me know what you're "
@@ -3017,10 +3025,12 @@ def _complete_exchange(
                 # of the reply's text is sent (ADR-047, decision D). The text
                 # sent is the text stored: an offer whose pending could not be
                 # written is dropped from it.
+                _before = full_reply
                 full_reply = await _bound_off_loop(
                     _turn_vault, _store_reply, _exchange, full_reply,
                     code_offer=_postgen.code_offer, **_store_kwargs,
                 )
+                telemetry.log_text_step("store_reply", _before, full_reply)
 
                 # 4. Re-stream verified response word by word
                 tokens = full_reply.split(" ")
@@ -3145,7 +3155,9 @@ def _complete_exchange(
     # Skipped on a constitutional refusal, which is never rewritten.
     if not _review_refused_ns:
         from src.llm.coaching_filter import filter_coaching_frame as _filter_cf
+        _before = reply
         reply = _filter_cf(reply, _intent_class, _is_conversational)
+        telemetry.log_text_step("coaching_filter", _before, reply)
 
     # B-MEM-005 / S1: response is finalized - commit pending hedge marks now.
     llm_adapter.commit_pending_hedge(session_id, _turn_vault)
@@ -3153,6 +3165,7 @@ def _complete_exchange(
     # Post-gen validators (source / vision / ask-first / empty-guard).
     # Non-streaming path: runs before final JSONResponse return.
     _postgen_ns = _run_postgen(reply, review_refused=_review_refused_ns)
+    telemetry.log_text_step("postgen_pipeline", reply, _postgen_ns.reply)
     reply = _postgen_ns.reply
     if _postgen_ns.ask_first_substituted or _postgen_ns.web_refusal_substituted:
         used_vault = False
@@ -3180,8 +3193,10 @@ def _complete_exchange(
     # (ADR-047, ADR-048); the response carries the text stored. Every write
     # belongs to the vault this exchange started in, whether it runs inline
     # or in a spawned thread (issue #144).
+    _before = reply
     reply = _store_reply(_exchange, reply, code_offer=_postgen_ns.code_offer,
                          **_store_kwargs)
+    telemetry.log_text_step("store_reply", _before, reply)
     if _skip_vault_write:
         logger.warning("[TASK] Skipped task detection (test session)")
     else:

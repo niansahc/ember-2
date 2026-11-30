@@ -19,9 +19,10 @@ from datetime import datetime
 
 import ollama
 
-from src.core.config import get_ember_auxiliary_model
+from src.core.config import get_ember_auxiliary_model, get_ollama_base_url
 from src.core.jsonio import RecordExistsError
 from src.memory.resolve_memory import find_conversation_ids_for_session
+from src.llm import generation_telemetry as telemetry
 from src.memory.write_memory import write_memory
 
 logger = logging.getLogger("ember.session_reflection")
@@ -99,7 +100,9 @@ def generate_session_reflection(
             # Thinking stays on (no think kwarg): no token budget to exhaust,
             # it runs in the background, and switching it off showed no
             # measured gain.
-            response = ollama.chat(
+            response = telemetry.timed_chat(
+                ollama.chat, tag="SESSION_REFLECT", step="reflection",
+                host=get_ollama_base_url(),
                 model=model,
                 messages=[
                     {"role": "system", "content": prompt},

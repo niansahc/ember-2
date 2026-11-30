@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -22,6 +23,7 @@ import httpx
 
 from src.core.config import get_ollama_base_url
 from src.core.timestamps import utc_log_timestamp_source
+from src.llm import generation_telemetry as telemetry
 
 logger = logging.getLogger("ember.grounding_check")
 
@@ -58,6 +60,32 @@ UNSUPPORTED CLAIMS: {unsupported_claims}
 Revise the response to remove or hedge these unsupported claims. Replace fabricated specifics with: "I don't have that in my memory." Do not add new claims. Keep everything else intact."""
 
 
+async def _post_chat(body: dict, *, timeout_s: float, step: str) -> dict:
+    """POST `body` to the local Ollama /api/chat and return the reply JSON.
+
+    Local instance, deliberately: the grounding check is an auxiliary call and
+    stays where embeddings and vision are, even when generation is pointed at
+    a remote host via EMBER_GENERATION_OLLAMA_HOST. Resolved rather than
+    hardcoded so it follows OLLAMA_HOST like every other local caller.
+    Exceptions propagate; each caller fails open.
+    """
+    host = get_ollama_base_url()
+    start = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            result = await client.post(f"{host}/api/chat", json=body)
+        data = result.json()
+    except Exception as exc:
+        telemetry.log_ollama_call(
+            tag="GROUNDING", step=step, host=host, request=body, response=None,
+            ms=telemetry.elapsed_ms(start), outcome=telemetry.outcome_of(exc))
+        raise
+    telemetry.log_ollama_call(
+        tag="GROUNDING", step=step, host=host, request=body, response=data,
+        ms=telemetry.elapsed_ms(start))
+    return data
+
+
 def should_check_grounding(intent_class: str) -> bool:
     """Return True if this intent class should trigger a grounding check."""
     return intent_class in GROUNDING_CHECK_INTENTS
@@ -92,22 +120,16 @@ async def run_grounding_check(
         response=response,
     )
     try:
-        # Local instance, deliberately: the grounding check is an auxiliary
-        # call and stays where embeddings and vision are, even when generation
-        # is pointed at a remote host via EMBER_GENERATION_OLLAMA_HOST.
-        # Resolved rather than hardcoded so it follows OLLAMA_HOST like every
-        # other local caller instead of silently diverging from it.
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            result = await client.post(
-                f"{get_ollama_base_url()}/api/chat",
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "stream": False,
-                    "options": {"temperature": 0, "num_predict": 50},
-                },
-            )
-        answer = result.json()["message"]["content"].strip()
+        data = await _post_chat(
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "options": {"temperature": 0, "num_predict": 50},
+            },
+            timeout_s=30.0, step="check",
+        )
+        answer = data["message"]["content"].strip()
         upper = answer.upper()
 
         if upper.startswith("YES"):
@@ -133,17 +155,15 @@ async def run_revision_pass(
         unsupported_claims=unsupported_claims,
     )
     try:
-        # Local instance, same reasoning as run_grounding_check above.
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            result = await client.post(
-                f"{get_ollama_base_url()}/api/chat",
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "stream": False,
-                },
-            )
-        revised = result.json()["message"]["content"].strip()
+        data = await _post_chat(
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+            },
+            timeout_s=60.0, step="revision",
+        )
+        revised = data["message"]["content"].strip()
         logger.warning("[GROUNDING] Revision pass completed")
         return revised
     except Exception as exc:

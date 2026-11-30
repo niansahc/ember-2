@@ -24,7 +24,8 @@ import re
 
 import ollama
 
-from src.core.config import get_ember_auxiliary_model
+from src.core.config import get_ember_auxiliary_model, get_ollama_base_url
+from src.llm import generation_telemetry as telemetry
 from src.state.models import VALID_STATE_CATEGORIES, StateRecord
 from src.state.state_service import StateService
 
@@ -163,7 +164,8 @@ class StateExtractor:
         )
 
         # Make the LLM call at low temperature for structured output
-        response = ollama.chat(
+        response = telemetry.timed_chat(
+            ollama.chat, tag="STATE_EXTRACT", step="extract", host=get_ollama_base_url(),
             model=self.model,
             messages=[
                 {

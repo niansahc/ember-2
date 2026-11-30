@@ -17,8 +17,11 @@ from src.core.config import (
     get_ember_generation_ollama_host,
     get_ember_model,
     get_ember_vision_model,
+    get_ollama_base_url,
+    normalize_ollama_host,
     spawn_vault_bound_thread,
 )
+from src.llm import generation_telemetry as telemetry
 
 logger = logging.getLogger("ember.llm")
 
@@ -104,14 +107,6 @@ def _retry_without_thinking(response, think: bool | None) -> bool:
     return True
 
 
-def _text_chunks(stream):
-    """Yield the non-empty reply text of each chunk of an Ollama stream."""
-    for chunk in stream:
-        content = chunk.get("message", {}).get("content", "")
-        if content:
-            yield content
-
-
 def _generation_client():
     """Return the client that RESPONSE GENERATION should call.
 
@@ -133,6 +128,12 @@ def _generation_client():
     if not host:
         return ollama
     return _client_for_host(host)
+
+
+def _generation_host_url() -> str:
+    """Base URL of the host _generation_client() reaches, for telemetry."""
+    host = get_ember_generation_ollama_host()
+    return normalize_ollama_host(host) if host else get_ollama_base_url()
 
 
 def list_generation_models() -> list[str]:
@@ -161,6 +162,9 @@ def list_generation_models() -> list[str]:
 # a no-op for the shipped model. An explicit `context_length` preference is
 # not subject to it.
 DEFAULT_NUM_CTX_CEILING = 32768
+
+# Output cap sent to the cloud providers (Anthropic, OpenAI).
+CLOUD_MAX_TOKENS = 4096
 
 
 def _log_safety_trigger(trigger_result) -> None:
@@ -480,7 +484,7 @@ class LLMAdapter:
         if context_packet.web_items:
             _prefix = "Based on current search results, "
 
-        draft_response = self._chat(
+        raw_draft = self._chat(
             system_prompt=system_prompt,
             user_message=context_packet.user_message,
             image_data=context_packet.image_data or [],
@@ -489,7 +493,8 @@ class LLMAdapter:
             assistant_prefix=_prefix,
             think=turn_think(thinking),
         )
-        draft_response = strip_think_blocks(draft_response)
+        draft_response = strip_think_blocks(raw_draft)
+        telemetry.log_text_step("think_strip", raw_draft, draft_response)
 
         _commit_delivery(context_packet)
 
@@ -587,13 +592,17 @@ class LLMAdapter:
                 final_response = RefusalText(
                     review_result.refusal_message or "I can't help with that."
                 )
+            telemetry.log_text_step(
+                f"review_{review_result.outcome}", draft_response, final_response)
 
         # BUG-008: strip trailing parenthetical questions when user has
         # objected to questions. Runs after safety review so the review
         # sees the unfiltered draft, but the user sees the cleaned output.
         # A refusal is never rewritten (CLAUDE.md implementation standard 2).
         if buf.question_suppressed and not is_review_refusal(final_response):
+            before_strip = final_response
             final_response = strip_trailing_parenthetical_question(final_response)
+            telemetry.log_text_step("bug008_strip", before_strip, final_response)
 
         # Empty response guard — if the draft collapsed to nothing after
         # think block stripping, or review returned empty reviewed_text,
@@ -601,10 +610,12 @@ class LLMAdapter:
         # recoverable error rather than sending a blank response to the user.
         if not final_response or not final_response.strip():
             logger.warning("[RESPONSE] Empty final_response - surfacing fallback message")
+            before_guard = final_response
             final_response = (
                 "I had trouble generating a response to that. Try rephrasing, "
                 "or let me know what you're actually trying to figure out."
             )
+            telemetry.log_text_step("empty_guard", before_guard, final_response)
 
         buf.add_turn(context_packet.user_message, final_response)
         # Background compression — avoids blocking the response by 3-8 seconds
@@ -1011,12 +1022,18 @@ class LLMAdapter:
         if think is not None:
             logger.info("[GEN] think=%s passed to ollama answer turn", think)
             chat_kwargs["think"] = think
-        response = _generation_client().chat(**chat_kwargs)
+        host = _generation_host_url()
+        with telemetry.OllamaCall(tag="GEN", step="answer", host=host,
+                                  request=chat_kwargs) as call:
+            call.response = response = _generation_client().chat(**chat_kwargs)
         # The reasoning used the whole budget and left no reply: the same
         # call once more without thinking. Once only; a second empty reply
         # reaches the empty-reply guard as before.
         if _retry_without_thinking(response, think):
-            response = _generation_client().chat(**{**chat_kwargs, "think": False})
+            retry_kwargs = {**chat_kwargs, "think": False}
+            with telemetry.OllamaCall(tag="GEN", step="answer retry", host=host,
+                                      request=retry_kwargs) as call:
+                call.response = response = _generation_client().chat(**retry_kwargs)
         generated = response["message"]["content"]
         if assistant_prefix:
             return assistant_prefix + generated
@@ -1060,18 +1077,27 @@ class LLMAdapter:
             chat_kwargs["think"] = think
         yielded = False
         last = {}
-        for chunk in _generation_client().chat(**chat_kwargs):
-            last = chunk
-            content = chunk.get("message", {}).get("content", "")
-            if content:
-                yielded = True
-                yield content
+        host = _generation_host_url()
+        with telemetry.OllamaCall(tag="GEN", step="answer", host=host,
+                                  request=chat_kwargs) as call:
+            for chunk in _generation_client().chat(**chat_kwargs):
+                call.response = last = chunk
+                content = chunk.get("message", {}).get("content", "")
+                if content:
+                    yielded = True
+                    yield content
         # Same rule as _chat_ollama: the reasoning used the whole budget and
         # nothing was streamed, so stream once more without thinking. The
         # final chunk carries done_reason. The prefix was already yielded.
         if not yielded and _retry_without_thinking(last, think):
-            yield from _text_chunks(
-                _generation_client().chat(**{**chat_kwargs, "think": False}))
+            retry_kwargs = {**chat_kwargs, "think": False}
+            with telemetry.OllamaCall(tag="GEN", step="answer retry", host=host,
+                                      request=retry_kwargs) as call:
+                for chunk in _generation_client().chat(**retry_kwargs):
+                    call.response = chunk
+                    content = chunk.get("message", {}).get("content", "")
+                    if content:
+                        yield content
 
     # ------------------------------------------------------------------
     # Anthropic (cloud)
@@ -1087,27 +1113,35 @@ class LLMAdapter:
 
         logger.info("[CLOUD] Anthropic %s - non-streaming", self.model)
 
-        resp = httpx.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={
-                "x-api-key": api_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            json={
-                "model": self.model,
-                "max_tokens": 4096,
-                "system": system_prompt,
-                "messages": [{"role": "user", "content": user_message}],
-                "temperature": temperature,
-            },
-            timeout=120.0,
-        )
+        with telemetry.CloudCall(tag="GEN", step="answer", provider="anthropic",
+                                 endpoint="/v1/messages", model=self.model,
+                                 max_tokens=CLOUD_MAX_TOKENS, stream=False) as call:
+            resp = httpx.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                },
+                json={
+                    "model": self.model,
+                    "max_tokens": CLOUD_MAX_TOKENS,
+                    "system": system_prompt,
+                    "messages": [{"role": "user", "content": user_message}],
+                    "temperature": temperature,
+                },
+                timeout=120.0,
+            )
 
-        if resp.status_code != 200:
-            raise ValueError(f"Anthropic API error {resp.status_code}: {resp.text[:300]}")
+            if resp.status_code != 200:
+                raise ValueError(f"Anthropic API error {resp.status_code}: {resp.text[:300]}")
 
-        data = resp.json()
+            data = resp.json()
+            usage = data.get("usage") or {}
+            call.stop_reason = data.get("stop_reason")
+            call.input_tokens = usage.get("input_tokens")
+            call.output_tokens = usage.get("output_tokens")
+            call.clean = True
         return data["content"][0]["text"]
 
     def _chat_anthropic_stream(
@@ -1120,24 +1154,27 @@ class LLMAdapter:
 
         logger.info("[CLOUD] Anthropic %s - streaming", self.model)
 
-        with httpx.stream(
-            "POST",
-            "https://api.anthropic.com/v1/messages",
-            headers={
-                "x-api-key": api_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            json={
-                "model": self.model,
-                "max_tokens": 4096,
-                "system": system_prompt,
-                "messages": [{"role": "user", "content": user_message}],
-                "temperature": temperature,
-                "stream": True,
-            },
-            timeout=120.0,
-        ) as resp:
+        with telemetry.CloudCall(tag="GEN", step="answer", provider="anthropic",
+                                 endpoint="/v1/messages", model=self.model,
+                                 max_tokens=CLOUD_MAX_TOKENS, stream=True) as call, \
+                httpx.stream(
+                    "POST",
+                    "https://api.anthropic.com/v1/messages",
+                    headers={
+                        "x-api-key": api_key,
+                        "anthropic-version": "2023-06-01",
+                        "content-type": "application/json",
+                    },
+                    json={
+                        "model": self.model,
+                        "max_tokens": CLOUD_MAX_TOKENS,
+                        "system": system_prompt,
+                        "messages": [{"role": "user", "content": user_message}],
+                        "temperature": temperature,
+                        "stream": True,
+                    },
+                    timeout=120.0,
+                ) as resp:
             if resp.status_code != 200:
                 error_text = resp.read().decode()
                 raise ValueError(f"Anthropic API error {resp.status_code}: {error_text[:300]}")
@@ -1152,10 +1189,19 @@ class LLMAdapter:
                 import json
                 try:
                     event = json.loads(data_str)
-                    if event.get("type") == "content_block_delta":
+                    event_type = event.get("type")
+                    if event_type == "content_block_delta":
                         text = event.get("delta", {}).get("text", "")
                         if text:
                             yield text
+                    elif event_type == "message_start":
+                        usage = (event.get("message") or {}).get("usage") or {}
+                        call.input_tokens = usage.get("input_tokens")
+                    elif event_type == "message_delta":
+                        call.stop_reason = (event.get("delta") or {}).get("stop_reason")
+                        call.output_tokens = (event.get("usage") or {}).get("output_tokens")
+                    elif event_type == "message_stop":
+                        call.clean = True
                 except (json.JSONDecodeError, KeyError):
                     continue
 
@@ -1173,28 +1219,36 @@ class LLMAdapter:
 
         logger.info("[CLOUD] OpenAI %s - non-streaming", self.model)
 
-        resp = httpx.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": self.model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_message},
-                ],
-                "temperature": temperature,
-                "max_tokens": 4096,
-            },
-            timeout=120.0,
-        )
+        with telemetry.CloudCall(tag="GEN", step="answer", provider="openai",
+                                 endpoint="/v1/chat/completions", model=self.model,
+                                 max_tokens=CLOUD_MAX_TOKENS, stream=False) as call:
+            resp = httpx.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": self.model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_message},
+                    ],
+                    "temperature": temperature,
+                    "max_tokens": CLOUD_MAX_TOKENS,
+                },
+                timeout=120.0,
+            )
 
-        if resp.status_code != 200:
-            raise ValueError(f"OpenAI API error {resp.status_code}: {resp.text[:300]}")
+            if resp.status_code != 200:
+                raise ValueError(f"OpenAI API error {resp.status_code}: {resp.text[:300]}")
 
-        data = resp.json()
+            data = resp.json()
+            usage = data.get("usage") or {}
+            call.stop_reason = (data.get("choices") or [{}])[0].get("finish_reason")
+            call.input_tokens = usage.get("prompt_tokens")
+            call.output_tokens = usage.get("completion_tokens")
+            call.clean = True
         return data["choices"][0]["message"]["content"]
 
     def _chat_openai_stream(
@@ -1207,25 +1261,28 @@ class LLMAdapter:
 
         logger.info("[CLOUD] OpenAI %s - streaming", self.model)
 
-        with httpx.stream(
-            "POST",
-            "https://api.openai.com/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": self.model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_message},
-                ],
-                "temperature": temperature,
-                "max_tokens": 4096,
-                "stream": True,
-            },
-            timeout=120.0,
-        ) as resp:
+        with telemetry.CloudCall(tag="GEN", step="answer", provider="openai",
+                                 endpoint="/v1/chat/completions", model=self.model,
+                                 max_tokens=CLOUD_MAX_TOKENS, stream=True) as call, \
+                httpx.stream(
+                    "POST",
+                    "https://api.openai.com/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": self.model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_message},
+                        ],
+                        "temperature": temperature,
+                        "max_tokens": CLOUD_MAX_TOKENS,
+                        "stream": True,
+                    },
+                    timeout=120.0,
+                ) as resp:
             if resp.status_code != 200:
                 error_text = resp.read().decode()
                 raise ValueError(f"OpenAI API error {resp.status_code}: {error_text[:300]}")
@@ -1235,12 +1292,16 @@ class LLMAdapter:
                     continue
                 data_str = line[6:]
                 if data_str == "[DONE]":
+                    call.clean = True
                     return
 
                 import json
                 try:
                     event = json.loads(data_str)
-                    delta = event.get("choices", [{}])[0].get("delta", {})
+                    choice = event.get("choices", [{}])[0]
+                    if choice.get("finish_reason"):
+                        call.stop_reason = choice["finish_reason"]
+                    delta = choice.get("delta", {})
                     text = delta.get("content", "")
                     if text:
                         yield text

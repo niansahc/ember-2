@@ -13,9 +13,9 @@ Triggered by intent class, not universally. See ADR-019 for design.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -70,20 +70,15 @@ async def _post_chat(body: dict, *, timeout_s: float, step: str) -> dict:
     Exceptions propagate; each caller fails open.
     """
     host = get_ollama_base_url()
-    start = time.perf_counter()
-    try:
+    # The version lookup is a blocking GET; done here it stays off the loop.
+    version = (await asyncio.to_thread(telemetry.ollama_version, host)
+               if telemetry.enabled() else None)
+    with telemetry.OllamaCall(tag="GROUNDING", step=step, host=host,
+                              request=body, version=version) as call:
         async with httpx.AsyncClient(timeout=timeout_s) as client:
             result = await client.post(f"{host}/api/chat", json=body)
-        data = result.json()
-    except Exception as exc:
-        telemetry.log_ollama_call(
-            tag="GROUNDING", step=step, host=host, request=body, response=None,
-            ms=telemetry.elapsed_ms(start), outcome=telemetry.outcome_of(exc))
-        raise
-    telemetry.log_ollama_call(
-        tag="GROUNDING", step=step, host=host, request=body, response=data,
-        ms=telemetry.elapsed_ms(start))
-    return data
+        call.response = result.json()
+    return call.response
 
 
 def should_check_grounding(intent_class: str) -> bool:

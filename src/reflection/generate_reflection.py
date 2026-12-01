@@ -137,7 +137,7 @@ def _llm_synthesize(selected: list[dict], prompt_template: str, source_label: st
     """
     import random
     import ollama
-    from src.core.config import get_ember_auxiliary_model, get_ollama_base_url
+    from src.core.config import get_ember_auxiliary_model
     from src.llm import generation_telemetry as telemetry
 
     # Shuffle to counteract recency bias (CLAUDE.md prompt writing standards)
@@ -172,7 +172,7 @@ def _llm_synthesize(selected: list[dict], prompt_template: str, source_label: st
     # Call the LLM
     try:
         response = telemetry.timed_chat(
-            ollama.chat, tag="REFLECTION", step="synthesis", host=get_ollama_base_url(),
+            ollama.chat, tag="REFLECTION", step="synthesis",
             model=get_ember_auxiliary_model(),
             messages=[{"role": "user", "content": prompt}],
             options={"temperature": 0.4, "num_predict": 800},

@@ -19,7 +19,7 @@ from datetime import datetime
 
 import ollama
 
-from src.core.config import get_ember_auxiliary_model, get_ollama_base_url
+from src.core.config import get_ember_auxiliary_model
 from src.core.jsonio import RecordExistsError
 from src.memory.resolve_memory import find_conversation_ids_for_session
 from src.llm import generation_telemetry as telemetry
@@ -102,7 +102,6 @@ def generate_session_reflection(
             # measured gain.
             response = telemetry.timed_chat(
                 ollama.chat, tag="SESSION_REFLECT", step="reflection",
-                host=get_ollama_base_url(),
                 model=model,
                 messages=[
                     {"role": "system", "content": prompt},

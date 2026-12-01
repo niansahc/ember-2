@@ -136,6 +136,16 @@ def _generation_host_url() -> str:
     return normalize_ollama_host(host) if host else get_ollama_base_url()
 
 
+def _text_chunks(stream, call: telemetry.OllamaCall):
+    """The non-empty text of each streamed chunk. Each chunk is recorded on
+    `call`, so the final one (done_reason, counters) is what gets logged."""
+    for chunk in stream:
+        call.response = chunk
+        content = chunk.get("message", {}).get("content", "")
+        if content:
+            yield content
+
+
 def list_generation_models() -> list[str]:
     """Model tags the generation host actually serves.
 
@@ -1076,28 +1086,20 @@ class LLMAdapter:
             logger.info("[GEN] think=%s passed to ollama answer turn", think)
             chat_kwargs["think"] = think
         yielded = False
-        last = {}
         host = _generation_host_url()
         with telemetry.OllamaCall(tag="GEN", step="answer", host=host,
                                   request=chat_kwargs) as call:
-            for chunk in _generation_client().chat(**chat_kwargs):
-                call.response = last = chunk
-                content = chunk.get("message", {}).get("content", "")
-                if content:
-                    yielded = True
-                    yield content
+            for content in _text_chunks(_generation_client().chat(**chat_kwargs), call):
+                yielded = True
+                yield content
         # Same rule as _chat_ollama: the reasoning used the whole budget and
         # nothing was streamed, so stream once more without thinking. The
         # final chunk carries done_reason. The prefix was already yielded.
-        if not yielded and _retry_without_thinking(last, think):
+        if not yielded and _retry_without_thinking(call.response or {}, think):
             retry_kwargs = {**chat_kwargs, "think": False}
             with telemetry.OllamaCall(tag="GEN", step="answer retry", host=host,
                                       request=retry_kwargs) as call:
-                for chunk in _generation_client().chat(**retry_kwargs):
-                    call.response = chunk
-                    content = chunk.get("message", {}).get("content", "")
-                    if content:
-                        yield content
+                yield from _text_chunks(_generation_client().chat(**retry_kwargs), call)
 
     # ------------------------------------------------------------------
     # Anthropic (cloud)
@@ -1113,9 +1115,9 @@ class LLMAdapter:
 
         logger.info("[CLOUD] Anthropic %s - non-streaming", self.model)
 
-        with telemetry.CloudCall(tag="GEN", step="answer", provider="anthropic",
-                                 endpoint="/v1/messages", model=self.model,
-                                 max_tokens=CLOUD_MAX_TOKENS, stream=False) as call:
+        with telemetry.CloudCall(provider="anthropic", endpoint="/v1/messages",
+                                 model=self.model, max_tokens=CLOUD_MAX_TOKENS,
+                                 stream=False) as call:
             resp = httpx.post(
                 "https://api.anthropic.com/v1/messages",
                 headers={
@@ -1141,7 +1143,6 @@ class LLMAdapter:
             call.stop_reason = data.get("stop_reason")
             call.input_tokens = usage.get("input_tokens")
             call.output_tokens = usage.get("output_tokens")
-            call.clean = True
         return data["content"][0]["text"]
 
     def _chat_anthropic_stream(
@@ -1154,9 +1155,9 @@ class LLMAdapter:
 
         logger.info("[CLOUD] Anthropic %s - streaming", self.model)
 
-        with telemetry.CloudCall(tag="GEN", step="answer", provider="anthropic",
-                                 endpoint="/v1/messages", model=self.model,
-                                 max_tokens=CLOUD_MAX_TOKENS, stream=True) as call, \
+        with telemetry.CloudCall(provider="anthropic", endpoint="/v1/messages",
+                                 model=self.model, max_tokens=CLOUD_MAX_TOKENS,
+                                 stream=True) as call, \
                 httpx.stream(
                     "POST",
                     "https://api.anthropic.com/v1/messages",
@@ -1219,9 +1220,9 @@ class LLMAdapter:
 
         logger.info("[CLOUD] OpenAI %s - non-streaming", self.model)
 
-        with telemetry.CloudCall(tag="GEN", step="answer", provider="openai",
-                                 endpoint="/v1/chat/completions", model=self.model,
-                                 max_tokens=CLOUD_MAX_TOKENS, stream=False) as call:
+        with telemetry.CloudCall(provider="openai", endpoint="/v1/chat/completions",
+                                 model=self.model, max_tokens=CLOUD_MAX_TOKENS,
+                                 stream=False) as call:
             resp = httpx.post(
                 "https://api.openai.com/v1/chat/completions",
                 headers={
@@ -1248,7 +1249,6 @@ class LLMAdapter:
             call.stop_reason = (data.get("choices") or [{}])[0].get("finish_reason")
             call.input_tokens = usage.get("prompt_tokens")
             call.output_tokens = usage.get("completion_tokens")
-            call.clean = True
         return data["choices"][0]["message"]["content"]
 
     def _chat_openai_stream(
@@ -1261,9 +1261,9 @@ class LLMAdapter:
 
         logger.info("[CLOUD] OpenAI %s - streaming", self.model)
 
-        with telemetry.CloudCall(tag="GEN", step="answer", provider="openai",
-                                 endpoint="/v1/chat/completions", model=self.model,
-                                 max_tokens=CLOUD_MAX_TOKENS, stream=True) as call, \
+        with telemetry.CloudCall(provider="openai", endpoint="/v1/chat/completions",
+                                 model=self.model, max_tokens=CLOUD_MAX_TOKENS,
+                                 stream=True) as call, \
                 httpx.stream(
                     "POST",
                     "https://api.openai.com/v1/chat/completions",

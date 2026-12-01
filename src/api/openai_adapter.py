@@ -509,6 +509,7 @@ def _store_reply(
     pending_guard is settled once the reply is stored: the exchange is
     answered, so a pending this turn consumed is not put back.
     """
+    unstored_reply = reply
     pending_id = None
     if code_offer is not None and not skip_vault_write:
         written, pending_id = _write_pending_confirmation(
@@ -522,6 +523,7 @@ def _store_reply(
                 logger.warning("[ASK_FIRST] Pending not written and the offer was "
                                "not found at the end of the reply (offer=%s)",
                                code_offer.kind)
+    telemetry.log_text_step("store_reply", unstored_reply, reply)
     try:
         exchange.record_reply(reply)
     except Exception:
@@ -2737,7 +2739,7 @@ def _complete_exchange(
         review's refuse_redirect outcome, read from the generated reply's
         type before anything transformed it (src/llm/refusal.py)."""
         from src.llm.post_gen_pipeline import run_post_gen_pipeline
-        return run_post_gen_pipeline(
+        result = run_post_gen_pipeline(
             reply,
             review_refused=review_refused,
             intent_class=_intent_class,
@@ -2757,6 +2759,8 @@ def _complete_exchange(
             web_search_status=context_packet.web_search_status,
             web_search_reason=context_packet.web_search_reason,
         )
+        telemetry.log_text_step("postgen_pipeline", reply, result.reply)
+        return result
 
     # A search ran this turn (assembly, the confirm path or the backstop):
     # every one of them finishes before generation starts. Gates the
@@ -2973,12 +2977,13 @@ def _complete_exchange(
                     # stripped the entire response (e.g. short refusal
                     # matched a closing pattern), refill immediately.
                     if not full_reply or not full_reply.strip():
-                        telemetry.log_text_step("coaching_empty_refill", full_reply, "")
+                        _before = full_reply
                         full_reply = (
                             "I had trouble generating a response to that. "
                             "Try rephrasing, or let me know what you're "
                             "actually trying to figure out."
                         )
+                        telemetry.log_text_step("coaching_empty_refill", _before, full_reply)
 
                 # B-MEM-005 / S1: response is now finalized - promote pending
                 # hedge marks. Done here (not at prompt-build time) so failed
@@ -2996,7 +3001,6 @@ def _complete_exchange(
                     _turn_vault, _run_postgen,
                     full_reply, review_refused=_review_refused,
                 )
-                telemetry.log_text_step("postgen_pipeline", full_reply, _postgen.reply)
                 full_reply = _postgen.reply
                 # When the post-gen pipeline substituted the response
                 # (ask-first or web-refusal), the vault badge is stale -
@@ -3013,24 +3017,23 @@ def _complete_exchange(
                 # zeroed the response. UAT-015: blank responses must
                 # never reach the client.
                 if not full_reply or not full_reply.strip():
-                    telemetry.log_text_step("final_empty_guard", full_reply, "")
+                    _before = full_reply
                     full_reply = (
                         "I had trouble generating a response to that. "
                         "Try rephrasing, or let me know what you're "
                         "actually trying to figure out."
                     )
+                    telemetry.log_text_step("final_empty_guard", _before, full_reply)
                     logger.warning("[EMPTY_GUARD] Final guard fired before re-stream")
 
                 # 3.8. Store the reply and the pending confirmation before any
                 # of the reply's text is sent (ADR-047, decision D). The text
                 # sent is the text stored: an offer whose pending could not be
                 # written is dropped from it.
-                _before = full_reply
                 full_reply = await _bound_off_loop(
                     _turn_vault, _store_reply, _exchange, full_reply,
                     code_offer=_postgen.code_offer, **_store_kwargs,
                 )
-                telemetry.log_text_step("store_reply", _before, full_reply)
 
                 # 4. Re-stream verified response word by word
                 tokens = full_reply.split(" ")
@@ -3165,7 +3168,6 @@ def _complete_exchange(
     # Post-gen validators (source / vision / ask-first / empty-guard).
     # Non-streaming path: runs before final JSONResponse return.
     _postgen_ns = _run_postgen(reply, review_refused=_review_refused_ns)
-    telemetry.log_text_step("postgen_pipeline", reply, _postgen_ns.reply)
     reply = _postgen_ns.reply
     if _postgen_ns.ask_first_substituted or _postgen_ns.web_refusal_substituted:
         used_vault = False
@@ -3193,10 +3195,8 @@ def _complete_exchange(
     # (ADR-047, ADR-048); the response carries the text stored. Every write
     # belongs to the vault this exchange started in, whether it runs inline
     # or in a spawned thread (issue #144).
-    _before = reply
     reply = _store_reply(_exchange, reply, code_offer=_postgen_ns.code_offer,
                          **_store_kwargs)
-    telemetry.log_text_step("store_reply", _before, reply)
     if _skip_vault_write:
         logger.warning("[TASK] Skipped task detection (test session)")
     else:

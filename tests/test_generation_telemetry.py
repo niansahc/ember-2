@@ -11,11 +11,15 @@ All fixtures are synthetic. ASCII only.
 
 from __future__ import annotations
 
+import asyncio
+import json
 from contextlib import contextmanager
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
+from src.llm import generation_telemetry as telemetry
 from src.llm.adapter import LLMAdapter
 from src.llm.prompt_guardrail import OLLAMA_NUM_PREDICT
 
@@ -25,11 +29,14 @@ MS = 1_000_000  # Ollama reports durations in nanoseconds
 
 
 @pytest.fixture
-def telemetry_on(monkeypatch):
-    monkeypatch.setenv("EMBER_GENERATION_DEBUG", "true")
+def pinned_version(monkeypatch):
     # The version lookup is its own HTTP call; tests pin its answer.
-    monkeypatch.setattr(
-        "src.llm.generation_telemetry.ollama_version", lambda host: "0.0.test")
+    monkeypatch.setattr(telemetry, "ollama_version", lambda host: "0.0.test")
+
+
+@pytest.fixture
+def telemetry_on(monkeypatch, pinned_version):
+    monkeypatch.setenv("EMBER_GENERATION_DEBUG", "true")
 
 
 def _bare_adapter(model="synthetic-model:1b"):
@@ -108,10 +115,8 @@ def test_off_by_default_logs_nothing(monkeypatch, caplog):
     assert _gen_call_lines(caplog) == []
 
 
-def test_flag_is_read_at_call_time(monkeypatch, caplog):
+def test_flag_is_read_at_call_time(monkeypatch, pinned_version, caplog):
     adapter = _bare_adapter()
-    monkeypatch.setattr(
-        "src.llm.generation_telemetry.ollama_version", lambda host: "0.0.test")
     with _ollama(adapter, lambda **kw: _ollama_reply()), \
             caplog.at_level("INFO", logger="ember.telemetry"):
         monkeypatch.delenv("EMBER_GENERATION_DEBUG", raising=False)
@@ -212,18 +217,12 @@ def test_aux_call_logs_its_tag_step_and_options(telemetry_on, caplog):
 
 
 def _fake_async_post(reply: dict):
-    import httpx
-
     async def fake_post(self, url, json=None, **kwargs):
         return httpx.Response(200, json=reply, request=httpx.Request("POST", url))
     return fake_post
 
 
 def test_grounding_check_and_revision_each_log_a_line(telemetry_on, caplog, monkeypatch):
-    import asyncio
-
-    import httpx
-
     from src.safety.grounding_check import run_grounding_check, run_revision_pass
 
     reply = {**_ollama_reply(""), "done_reason": "length", "eval_count": 50}
@@ -233,6 +232,7 @@ def test_grounding_check_and_revision_each_log_a_line(telemetry_on, caplog, monk
         asyncio.run(run_revision_pass(PROMPT_SENTINEL, "a synthetic claim"))
     check, revision = (_fields(line) for line in _gen_call_lines(caplog))
     assert (check["tag"], check["step"]) == ("GROUNDING", "check")
+    assert check["ollama"] == "0.0.test"
     assert check["num_predict"] == "50" and check["think"] == "unset"
     assert check["done_reason"] == "length" and check["eval"] == "50"
     assert (revision["tag"], revision["step"]) == ("GROUNDING", "revision")
@@ -240,11 +240,32 @@ def test_grounding_check_and_revision_each_log_a_line(telemetry_on, caplog, monk
     assert PROMPT_SENTINEL not in caplog.text
 
 
+def test_grounding_looks_up_the_version_off_the_event_loop(telemetry_on, caplog, monkeypatch):
+    """The version lookup is a blocking GET; on the grounding path it runs
+    in a worker thread, so a slow or dead host never stalls the loop."""
+    import threading
+
+    from src.safety.grounding_check import run_revision_pass
+
+    lookup_threads = []
+
+    def recording_version(host):
+        lookup_threads.append(threading.current_thread())
+        return "0.0.off-loop"
+
+    async def timeout_post(self, url, json=None, **kwargs):
+        raise httpx.ReadTimeout("synthetic", request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(telemetry, "ollama_version", recording_version)
+    monkeypatch.setattr(httpx.AsyncClient, "post", timeout_post)
+    with caplog.at_level("INFO", logger="ember.telemetry"):
+        asyncio.run(run_revision_pass("original", "claim"))
+    assert lookup_threads, "the lookup must run"
+    assert threading.main_thread() not in lookup_threads
+    assert _fields(_gen_call_lines(caplog)[0])["ollama"] == "0.0.off-loop"
+
+
 def test_grounding_revision_failure_logs_the_outcome(telemetry_on, caplog, monkeypatch):
-    import asyncio
-
-    import httpx
-
     from src.safety.grounding_check import run_revision_pass
 
     async def timeout_post(self, url, json=None, **kwargs):
@@ -256,48 +277,56 @@ def test_grounding_revision_failure_logs_the_outcome(telemetry_on, caplog, monke
     assert _fields(_gen_call_lines(caplog)[0])["outcome"] == "timeout"
 
 
-def _background_calls():
-    """One call per module that uses the module-level ollama.chat directly,
-    with the patch target its own tests use. Returns (label, patch target,
-    callable) triples; each callable makes exactly one model call."""
-    from src.reflection import generate_reflection as gr
-    from src.reflection import lodestone_synthesis as ls
-    from src.reflection import session_reflection as sr
-    from src.safety import deviation_detector as dd
+def _state_extract():
     from src.state.state_extractor import StateExtractor
-
-    words = " ".join(["word"] * 12)
-    return [
-        ("STATE_EXTRACT", "src.state.state_extractor.ollama.chat",
-         lambda: StateExtractor(model="aux-model:1b")._do_extract(words, "reply")),
-        ("LODESTONE_SYNTHESIS", "ollama.chat", lambda: ls._ollama_text("prompt", 30)),
-        ("DEVIATION", "ollama.chat",
-         lambda: dd._run_second_pass({"name": "synthetic", "markers": ["m"]}, "current")),
-        ("REFLECTION", "ollama.chat",
-         lambda: gr._llm_synthesize(
-             [{"text": "a synthetic record", "timestamp": "2026-03-15T10-00-00"}],
-             "{records}{record_count}{window_start}{window_end}{source_types}", "journal")),
-        ("SESSION_REFLECT", "src.reflection.session_reflection.ollama.chat",
-         lambda: _session_reflection(sr)),
-    ]
+    StateExtractor(model="aux-model:1b")._do_extract(" ".join(["word"] * 12), "reply")
 
 
-def _session_reflection(sr):
+def _lodestone_stage():
+    from src.reflection import lodestone_synthesis
+    lodestone_synthesis._ollama_text("prompt", 30)
+
+
+def _deviation_second_pass():
+    from src.safety import deviation_detector
+    deviation_detector._run_second_pass({"name": "synthetic", "markers": ["m"]}, "current")
+
+
+def _reflection_synthesis():
+    from src.reflection import generate_reflection
+    generate_reflection._llm_synthesize(
+        [{"text": "a synthetic record", "timestamp": "2026-03-15T10-00-00"}],
+        "{records}{record_count}{window_start}{window_end}{source_types}", "journal")
+
+
+def _session_reflection():
+    from src.reflection import session_reflection
     turns = [{"user": "a synthetic question", "assistant": "a synthetic answer"}] * 5
-    with patch.object(sr, "write_memory", return_value=None):
-        sr.generate_session_reflection(turns, session_id="sess_test_001", model="aux-model:1b")
+    with patch.object(session_reflection, "write_memory", return_value=None):
+        session_reflection.generate_session_reflection(
+            turns, session_id="sess_test_001", model="aux-model:1b")
 
 
-@pytest.mark.parametrize(
-    "tag", ["STATE_EXTRACT", "LODESTONE_SYNTHESIS", "DEVIATION", "REFLECTION", "SESSION_REFLECT"])
+# One call per module that uses the module-level ollama.chat directly, with
+# the patch target its own tests use. Each callable makes exactly one call.
+_BACKGROUND = {
+    "STATE_EXTRACT": ("src.state.state_extractor.ollama.chat", _state_extract),
+    "LODESTONE_SYNTHESIS": ("ollama.chat", _lodestone_stage),
+    "DEVIATION": ("ollama.chat", _deviation_second_pass),
+    "REFLECTION": ("ollama.chat", _reflection_synthesis),
+    "SESSION_REFLECT": ("src.reflection.session_reflection.ollama.chat", _session_reflection),
+}
+
+
+@pytest.mark.parametrize("tag", list(_BACKGROUND))
 def test_background_callers_log_a_line(telemetry_on, caplog, tag):
-    label, target, call = next(c for c in _background_calls() if c[0] == tag)
+    target, call = _BACKGROUND[tag]
     with patch(target, return_value=_ollama_reply('{"extractions": []}')), \
             caplog.at_level("INFO", logger="ember.telemetry"):
         call()
     lines = _gen_call_lines(caplog)
     assert len(lines) == 1
-    assert _fields(lines[0])["tag"] == label
+    assert _fields(lines[0])["tag"] == tag
 
 
 class _FakeStream:
@@ -324,8 +353,6 @@ def _cloud_adapter(model):
 
 
 def test_anthropic_call_logs_stop_reason_and_tokens(telemetry_on, caplog):
-    import httpx
-
     body = {"content": [{"text": REPLY_SENTINEL}], "stop_reason": "max_tokens",
             "usage": {"input_tokens": 900, "output_tokens": 4096}}
     adapter = _cloud_adapter("claude-synthetic")
@@ -343,35 +370,30 @@ def test_anthropic_call_logs_stop_reason_and_tokens(telemetry_on, caplog):
     assert PROMPT_SENTINEL not in caplog.text and REPLY_SENTINEL not in caplog.text
 
 
-def test_anthropic_stream_is_clean_only_after_message_stop(telemetry_on, caplog):
-    import json
+_ANTHROPIC_EVENTS = [
+    {"type": "message_start", "message": {"usage": {"input_tokens": 50}}},
+    {"type": "content_block_delta", "delta": {"text": "A synthetic reply."}},
+    {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+     "usage": {"output_tokens": 6}},
+    {"type": "message_stop"},
+]
 
-    events = [
-        {"type": "message_start", "message": {"usage": {"input_tokens": 50}}},
-        {"type": "content_block_delta", "delta": {"text": "A synthetic reply."}},
-        {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-         "usage": {"output_tokens": 6}},
-        {"type": "message_stop"},
-    ]
+
+@pytest.mark.parametrize("cut,clean", [(len(_ANTHROPIC_EVENTS), "true"), (3, "false")])
+def test_anthropic_stream_is_clean_only_after_message_stop(telemetry_on, caplog, cut, clean):
     adapter = _cloud_adapter("claude-synthetic")
-    for cut, clean in ((len(events), "true"), (3, "false")):
-        caplog.clear()
-        lines = [f"data: {json.dumps(e)}" for e in events[:cut]]
-        with patch("src.llm.adapter.httpx.stream", return_value=_FakeStream(lines)), \
-                caplog.at_level("INFO", logger="ember.telemetry"):
-            text = "".join(adapter._chat_anthropic_stream("system", "user"))
-        assert text == "A synthetic reply."
-        f = _fields(_gen_call_lines(caplog)[0])
-        assert f["stream_clean"] == clean
-        assert f["done_reason"] == "end_turn"
-        assert (f["prompt_eval"], f["eval"]) == ("50", "6")
+    lines = [f"data: {json.dumps(e)}" for e in _ANTHROPIC_EVENTS[:cut]]
+    with patch("src.llm.adapter.httpx.stream", return_value=_FakeStream(lines)), \
+            caplog.at_level("INFO", logger="ember.telemetry"):
+        text = "".join(adapter._chat_anthropic_stream("system", "user"))
+    assert text == "A synthetic reply."
+    f = _fields(_gen_call_lines(caplog)[0])
+    assert f["stream_clean"] == clean
+    assert f["done_reason"] == "end_turn"
+    assert (f["prompt_eval"], f["eval"]) == ("50", "6")
 
 
 def test_openai_calls_log_finish_reason(telemetry_on, caplog):
-    import json
-
-    import httpx
-
     body = {"choices": [{"message": {"content": "x"}, "finish_reason": "length"}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 4096}}
     adapter = _cloud_adapter("gpt-synthetic")
@@ -390,8 +412,20 @@ def test_openai_calls_log_finish_reason(telemetry_on, caplog):
     plain, streamed = (_fields(line) for line in _gen_call_lines(caplog))
     assert plain["provider"] == "openai" and plain["done_reason"] == "length"
     assert plain["eval"] == "4096"
+    assert plain["stream_clean"] == "true"
     assert streamed["stream"] == "true" and streamed["done_reason"] == "stop"
     assert streamed["stream_clean"] == "true"
+
+
+def test_failed_cloud_call_is_not_clean(telemetry_on, caplog):
+    adapter = _cloud_adapter("claude-synthetic")
+    with patch("src.llm.adapter.httpx.post",
+               return_value=httpx.Response(500, text="x",
+                                           request=httpx.Request("POST", "https://x"))), \
+            caplog.at_level("INFO", logger="ember.telemetry"), pytest.raises(ValueError):
+        adapter._chat_anthropic("system", "user")
+    f = _fields(_gen_call_lines(caplog)[0])
+    assert f["outcome"] == "error" and f["stream_clean"] == "false"
 
 
 # --- [POSTGEN_LEN] ---------------------------------------------------------
@@ -407,8 +441,6 @@ def _postgen_lines(caplog) -> dict[str, dict[str, str]]:
 
 
 def test_text_step_line_reports_lengths_and_termination(telemetry_on, caplog):
-    from src.llm import generation_telemetry as telemetry
-
     with caplog.at_level("INFO", logger="ember.telemetry"):
         telemetry.log_text_step("coaching_filter", "One. Two " + REPLY_SENTINEL, "One. Two")
         telemetry.log_text_step("grounding_revision", "abc", "One.")
@@ -422,17 +454,13 @@ def test_text_step_line_reports_lengths_and_termination(telemetry_on, caplog):
 
 def test_text_step_is_silent_when_off(monkeypatch, caplog):
     """Absence test; the test above is its positive control."""
-    from src.llm import generation_telemetry as telemetry
-
     monkeypatch.delenv("EMBER_GENERATION_DEBUG", raising=False)
     with caplog.at_level("DEBUG"):
         telemetry.log_text_step("coaching_filter", "a", "b")
     assert _postgen_lines(caplog) == {}
 
 
-def test_streaming_turn_logs_each_text_step(telemetry_on, caplog):
-    from fastapi.testclient import TestClient
-
+def test_streaming_turn_logs_each_text_step(telemetry_on, keyless_client, caplog):
     from tests.test_generation_failure_stream import _post
 
     draft = "A synthetic draft reply that runs for two sentences. " + REPLY_SENTINEL + " ends."
@@ -441,15 +469,12 @@ def test_streaming_turn_logs_each_text_step(telemetry_on, caplog):
     async def fake_revision(response, claims, model="qwen3:8b"):
         return revised
 
-    with patch("src.api.main.get_ember_api_key", return_value=None):
-        from src.api.main import app
-        client = TestClient(app)
-        with caplog.at_level("INFO", logger="ember.telemetry"):
-            resp = _post(client, stream=True, iter_items=[draft], extra=(
-                patch("src.safety.grounding_check.run_grounding_check",
-                      return_value=(False, "claim")),
-                patch("src.safety.grounding_check.run_revision_pass", side_effect=fake_revision),
-            ))
+    with caplog.at_level("INFO", logger="ember.telemetry"):
+        resp = _post(keyless_client, stream=True, iter_items=[draft], extra=(
+            patch("src.safety.grounding_check.run_grounding_check",
+                  return_value=(False, "claim")),
+            patch("src.safety.grounding_check.run_revision_pass", side_effect=fake_revision),
+        ))
     assert resp.status_code == 200
     lines = _postgen_lines(caplog)
     assert lines["grounding_revision"]["before"] == str(len(draft))
@@ -460,8 +485,6 @@ def test_streaming_turn_logs_each_text_step(telemetry_on, caplog):
 
 
 def test_generation_logs_the_think_strip_step(telemetry_on, caplog):
-    from unittest.mock import MagicMock
-
     from src.context.models import ContextPacket
     from src.safety.models import SafetyTriggerResult
 
@@ -483,8 +506,6 @@ def test_generation_logs_the_think_strip_step(telemetry_on, caplog):
 
 
 def test_ollama_version_is_unknown_and_uncached_when_unreachable(monkeypatch):
-    from src.llm import generation_telemetry as telemetry
-
     calls = []
 
     def fake_get(url, timeout):
@@ -499,10 +520,6 @@ def test_ollama_version_is_unknown_and_uncached_when_unreachable(monkeypatch):
 
 
 def test_ollama_version_is_cached_per_host_after_success(monkeypatch):
-    import httpx
-
-    from src.llm import generation_telemetry as telemetry
-
     calls = []
 
     def fake_get(url, timeout):

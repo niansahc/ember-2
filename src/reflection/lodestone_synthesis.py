@@ -21,11 +21,7 @@ from datetime import datetime, timedelta
 
 import ollama
 
-from src.core.config import (
-    get_ember_auxiliary_model,
-    get_ollama_base_url,
-    get_private_vault_path,
-)
+from src.core.config import get_ember_auxiliary_model, get_private_vault_path
 from src.llm import generation_telemetry as telemetry
 from src.memory import lodestone_service
 from src.memory.service import MemoryService
@@ -166,7 +162,7 @@ def _ollama_text(prompt: str, num_predict: int) -> str | None:
     error so callers short-circuit cleanly."""
     try:
         result = telemetry.timed_chat(
-            ollama.chat, tag="LODESTONE_SYNTHESIS", step="stage", host=get_ollama_base_url(),
+            ollama.chat, tag="LODESTONE_SYNTHESIS", step="stage",
             model=get_ember_auxiliary_model(),
             messages=[{"role": "user", "content": prompt}],
             options={"temperature": 0.0, "num_predict": num_predict},

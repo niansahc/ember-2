@@ -18,7 +18,8 @@ A request field the caller did not send is logged as `unset` (Ollama then
 applies its own default). A response field Ollama did not return is `na`.
 Durations are Ollama's own (nanoseconds, logged in ms); `ms` is the wall
 time the caller waited. `stream_clean` is true when the final chunk had
-done=true (cloud: the provider's stop event arrived).
+done=true (cloud: the provider's stop event arrived, or a non-streaming
+reply returned).
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from typing import Any, Callable
 
 import httpx
 
-from src.core.config import get_ember_generation_debug
+from src.core.config import get_ember_generation_debug, get_ollama_base_url
 
 logger = logging.getLogger("ember.telemetry")
 
@@ -46,7 +47,9 @@ def enabled() -> bool:
 
 
 def ollama_version(host: str) -> str:
-    """The Ollama server version at `host`, or "unknown".
+    """The Ollama server version at `host`, or "unknown". A blocking GET on
+    a cache miss: async callers look it up off the event loop and pass it to
+    OllamaCall as `version`.
 
     Only a successful lookup is cached, so a server that was down at the
     first call is asked again on the next one.
@@ -66,22 +69,12 @@ def ollama_version(host: str) -> str:
     return version
 
 
-def _get(obj: Any, name: str) -> Any:
-    """Read a field from a dict or an ollama response object."""
-    if obj is None:
-        return None
-    try:
-        return obj.get(name)
-    except Exception:
-        return getattr(obj, name, None)
-
-
-def _ns_to_ms(value: Any) -> str:
-    return "na" if value is None else str(int(value) // 1_000_000)
-
-
 def _na(value: Any) -> str:
     return "na" if value is None else str(value)
+
+
+def _flag(value: bool) -> str:
+    return "true" if value else "false"
 
 
 def outcome_of(exc: BaseException) -> str:
@@ -90,113 +83,89 @@ def outcome_of(exc: BaseException) -> str:
     return f"error type={type(exc).__name__}"
 
 
-def log_ollama_call(
-    *,
-    tag: str,
-    step: str,
-    host: str,
-    request: dict,
-    response: Any,
-    ms: int,
-    outcome: str = "ok",
-    endpoint: str = "/api/chat",
-) -> None:
-    """One [GEN_CALL] line for an Ollama call. `request` is the chat kwargs
-    or raw JSON body sent; `response` the reply (or final stream chunk), or
-    None when the call raised."""
-    if not enabled():
-        return
-    options = request.get("options") or {}
-    think = request["think"] if "think" in request else "unset"
-    logger.info(
-        "[GEN_CALL] tag=%s step=%s outcome=%s provider=ollama ollama=%s host=%s "
-        "endpoint=%s stream=%s model=%s num_ctx=%s num_predict=%s think=%s "
-        "done_reason=%s prompt_eval=%s eval=%s load_ms=%s total_ms=%s ms=%d "
-        "stream_clean=%s",
-        tag, step.replace(" ", "_"), outcome, ollama_version(host), host,
-        endpoint, "true" if request.get("stream") else "false",
-        request.get("model"), options.get("num_ctx", "unset"),
-        options.get("num_predict", "unset"), think,
-        _na(_get(response, "done_reason")), _na(_get(response, "prompt_eval_count")),
-        _na(_get(response, "eval_count")), _ns_to_ms(_get(response, "load_duration")),
-        _ns_to_ms(_get(response, "total_duration")), ms,
-        "true" if _get(response, "done") is True else "false",
-    )
+def elapsed_ms(start: float) -> int:
+    return int((time.perf_counter() - start) * 1000)
 
 
-def log_cloud_call(
-    *,
-    tag: str,
-    step: str,
-    provider: str,
-    endpoint: str,
-    model: str,
-    max_tokens: Any,
-    stream: bool,
-    stop_reason: Any,
-    input_tokens: Any,
-    output_tokens: Any,
-    ms: int,
-    stream_clean: bool,
-    outcome: str = "ok",
-) -> None:
-    """One [GEN_CALL] line for a cloud provider call."""
-    if not enabled():
-        return
-    logger.info(
-        "[GEN_CALL] tag=%s step=%s outcome=%s provider=%s endpoint=%s stream=%s "
-        "model=%s max_tokens=%s done_reason=%s prompt_eval=%s eval=%s ms=%d "
-        "stream_clean=%s",
-        tag, step.replace(" ", "_"), outcome, provider, endpoint,
-        "true" if stream else "false", model, _na(max_tokens), _na(stop_reason),
-        _na(input_tokens), _na(output_tokens), ms, "true" if stream_clean else "false",
-    )
+class _TimedCall:
+    """Times one model call and, when telemetry is on, logs one [GEN_CALL]
+    line on exit. An exception propagates unchanged; a stream closed by its
+    consumer (GeneratorExit) is logged as outcome=closed."""
 
+    _start = 0.0
 
-class OllamaCall:
-    """Context manager around one Ollama call: logs one [GEN_CALL] line on
-    exit when telemetry is on. The caller sets `.response` to the reply, or
-    for a stream to each chunk as it arrives, so the final chunk is logged.
-    An exception propagates unchanged; a stream closed by its consumer
-    (GeneratorExit) is logged as outcome=closed.
-
-        with telemetry.OllamaCall(tag="GEN", step="answer", host=h, request=kw) as call:
-            call.response = client.chat(**kw)
-    """
-
-    def __init__(self, *, tag: str, step: str, host: str, request: dict) -> None:
-        self.tag = tag
-        self.step = step
-        self.host = host
-        self.request = request
-        self.response: Any = None
-        self._start = 0.0
-
-    def __enter__(self) -> "OllamaCall":
+    def __enter__(self):
         self._start = time.perf_counter()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
+        if not enabled():
+            return False
         if exc_type is None:
             outcome = "ok"
         elif issubclass(exc_type, GeneratorExit):
             outcome = "closed"
         else:
             outcome = outcome_of(exc)
-        log_ollama_call(
-            tag=self.tag, step=self.step, host=self.host, request=self.request,
-            response=self.response, ms=elapsed_ms(self._start), outcome=outcome)
+        self._log(outcome, elapsed_ms(self._start), exc_type is None)
         return False
 
+    def _log(self, outcome: str, ms: int, returned: bool) -> None:
+        raise NotImplementedError
 
-class CloudCall:
-    """Context manager around one cloud provider call: logs one [GEN_CALL]
-    line on exit when telemetry is on. The caller fills `stop_reason`,
-    `input_tokens` and `output_tokens` from the reply or stream events, and
-    sets `clean` once the provider's final event (or reply) arrived."""
 
-    def __init__(self, *, tag: str, step: str, provider: str, endpoint: str,
-                 model: str, max_tokens: Any, stream: bool) -> None:
+class OllamaCall(_TimedCall):
+    """One Ollama call. `request` is the chat kwargs or raw JSON body sent;
+    the caller sets `.response` to the reply, or for a stream to each chunk
+    as it arrives, so the final chunk is logged. `host` defaults to the
+    local instance.
+
+        with telemetry.OllamaCall(tag="GEN", step="answer", host=h, request=kw) as call:
+            call.response = client.chat(**kw)
+    """
+
+    def __init__(self, *, tag: str, step: str, request: dict,
+                 host: str | None = None, version: str | None = None) -> None:
+        self.tag = tag
+        self.step = step
+        self.request = request
+        self.host = host
+        self.version = version
+        self.response: Any = None
+
+    def _log(self, outcome: str, ms: int, returned: bool) -> None:
+        host = self.host or get_ollama_base_url()
+        request = self.request
+        options = request.get("options") or {}
+        response = {} if self.response is None else self.response
+
+        def ns_to_ms(name: str) -> str:
+            value = response.get(name)
+            return "na" if value is None else str(int(value) // 1_000_000)
+
+        logger.info(
+            "[GEN_CALL] tag=%s step=%s outcome=%s provider=ollama ollama=%s host=%s "
+            "endpoint=/api/chat stream=%s model=%s num_ctx=%s num_predict=%s think=%s "
+            "done_reason=%s prompt_eval=%s eval=%s load_ms=%s total_ms=%s ms=%d "
+            "stream_clean=%s",
+            self.tag, self.step.replace(" ", "_"), outcome,
+            self.version or ollama_version(host), host,
+            _flag(request.get("stream")), request.get("model"),
+            options.get("num_ctx", "unset"), options.get("num_predict", "unset"),
+            request["think"] if "think" in request else "unset",
+            _na(response.get("done_reason")), _na(response.get("prompt_eval_count")),
+            _na(response.get("eval_count")), ns_to_ms("load_duration"),
+            ns_to_ms("total_duration"), ms, _flag(response.get("done") is True),
+        )
+
+
+class CloudCall(_TimedCall):
+    """One cloud provider call. The caller fills `stop_reason`,
+    `input_tokens` and `output_tokens` from the reply or stream events; a
+    stream also sets `clean` once the provider's final event arrived."""
+
+    def __init__(self, *, provider: str, endpoint: str, model: str, max_tokens: Any,
+                 stream: bool, tag: str = "GEN", step: str = "answer") -> None:
         self.tag = tag
         self.step = step
         self.provider = provider
@@ -208,29 +177,21 @@ class CloudCall:
         self.input_tokens: Any = None
         self.output_tokens: Any = None
         self.clean = False
-        self._start = 0.0
 
-    def __enter__(self) -> "CloudCall":
-        self._start = time.perf_counter()
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> bool:
-        if exc_type is None:
-            outcome = "ok"
-        elif issubclass(exc_type, GeneratorExit):
-            outcome = "closed"
-        else:
-            outcome = outcome_of(exc)
-        log_cloud_call(
-            tag=self.tag, step=self.step, provider=self.provider, endpoint=self.endpoint,
-            model=self.model, max_tokens=self.max_tokens, stream=self.stream,
-            stop_reason=self.stop_reason, input_tokens=self.input_tokens,
-            output_tokens=self.output_tokens, ms=elapsed_ms(self._start),
-            stream_clean=self.clean, outcome=outcome)
-        return False
+    def _log(self, outcome: str, ms: int, returned: bool) -> None:
+        logger.info(
+            "[GEN_CALL] tag=%s step=%s outcome=%s provider=%s endpoint=%s stream=%s "
+            "model=%s max_tokens=%s done_reason=%s prompt_eval=%s eval=%s ms=%d "
+            "stream_clean=%s",
+            self.tag, self.step.replace(" ", "_"), outcome, self.provider, self.endpoint,
+            _flag(self.stream), self.model, _na(self.max_tokens), _na(self.stop_reason),
+            _na(self.input_tokens), _na(self.output_tokens), ms,
+            _flag(self.clean or (returned and not self.stream)),
+        )
 
 
-def timed_chat(call: Callable[..., Any], *, tag: str, step: str, host: str, **chat_kwargs) -> Any:
+def timed_chat(call: Callable[..., Any], *, tag: str, step: str,
+               host: str | None = None, **chat_kwargs) -> Any:
     """call(**chat_kwargs) inside an OllamaCall."""
     with OllamaCall(tag=tag, step=step, host=host, request=chat_kwargs) as logged:
         logged.response = call(**chat_kwargs)
@@ -246,9 +207,5 @@ def log_text_step(step: str, before: str | None, after: str | None) -> None:
     logger.info(
         "[POSTGEN_LEN] step=%s before=%d after=%d ends_terminated=%s",
         step, len(before_text), len(after_text),
-        "true" if after_text.rstrip().endswith(_TERMINATORS) else "false",
+        _flag(after_text.rstrip().endswith(_TERMINATORS)),
     )
-
-
-def elapsed_ms(start: float) -> int:
-    return int((time.perf_counter() - start) * 1000)

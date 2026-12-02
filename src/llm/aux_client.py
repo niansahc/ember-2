@@ -38,14 +38,17 @@ Each call logs one line, labels and numbers only, never prompt or reply text:
     [TAG] step ms=412
     [TAG] step outcome=timeout ms=15003
     [TAG] step outcome=error type=ConnectError ms=3
+With EMBER_GENERATION_DEBUG on, each call also logs one [GEN_CALL] line
+(src/llm/generation_telemetry.py).
 """
 
 import functools
 import logging
 import time
 
-import httpx
 import ollama
+
+from src.llm import generation_telemetry as telemetry
 
 logger = logging.getLogger("ember.aux")
 
@@ -96,15 +99,11 @@ def aux_chat(*, tag: str, step: str, timeout_s: float, **chat_kwargs):
     """
     start = time.perf_counter()
     try:
-        response = _client_for_timeout(timeout_s).chat(**chat_kwargs)
+        response = telemetry.timed_chat(
+            _client_for_timeout(timeout_s).chat, tag=tag, step=step, **chat_kwargs)
     except Exception as exc:
-        ms = int((time.perf_counter() - start) * 1000)
-        if isinstance(exc, httpx.TimeoutException):
-            outcome = "outcome=timeout"
-        else:
-            outcome = f"outcome=error type={type(exc).__name__}"
-        logger.warning("[%s] %s %s ms=%d", tag, step, outcome, ms)
+        logger.warning("[%s] %s outcome=%s ms=%d", tag, step,
+                       telemetry.outcome_of(exc), telemetry.elapsed_ms(start))
         raise
-    ms = int((time.perf_counter() - start) * 1000)
-    logger.info("[%s] %s ms=%d", tag, step, ms)
+    logger.info("[%s] %s ms=%d", tag, step, telemetry.elapsed_ms(start))
     return response

@@ -452,6 +452,18 @@ def get_ember_classifier_telemetry() -> bool:
     return os.getenv("EMBER_CLASSIFIER_TELEMETRY", "").lower() in ("1", "true", "yes")
 
 
+def get_ember_generation_debug() -> bool:
+    """Return True when EMBER_GENERATION_DEBUG is enabled.
+
+    Gates the per-call [GEN_CALL] and per-step [POSTGEN_LEN] lines
+    (src/llm/generation_telemetry.py): model, options sent, Ollama's
+    counters and durations, text lengths. Metadata only, never prompt or
+    reply text. Separate from EMBER_DEBUG, which gates content-bearing
+    diagnostics. Read at call time. Default False.
+    """
+    return os.getenv("EMBER_GENERATION_DEBUG", "").lower() in ("1", "true", "yes")
+
+
 def default_app_log_path() -> Path:
     """Default application log path. Outside the repo tree by design."""
     return Path.home() / ".ember" / "logs" / "ember-api.log"
@@ -564,7 +576,14 @@ def get_ollama_base_url() -> str:
     tests/test_generation_host.py pins this against the library's own parser so
     the two cannot drift.
     """
-    host = (os.getenv("OLLAMA_HOST") or "").strip()
+    return normalize_ollama_host(os.getenv("OLLAMA_HOST") or "")
+
+
+def normalize_ollama_host(host: str) -> str:
+    """An Ollama host value as a base URL, resolved as the ollama package
+    resolves OLLAMA_HOST (see get_ollama_base_url). Empty means the local
+    default."""
+    host = host.strip()
     if not host:
         return "http://127.0.0.1:11434"
 

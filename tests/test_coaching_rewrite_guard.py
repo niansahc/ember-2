@@ -16,11 +16,10 @@ from unittest.mock import patch
 import pytest
 
 import src.llm.coaching_filter as coaching_filter
+from tests.test_auxiliary_think import _NON_DELETABLE, _think_off
 from tests.test_thinking_budget_retry import _scripted
 
 _ORIGINAL = "Your feelings are valid. The release moved to Thursday because the build failed."
-_NON_DELETABLE = [{"pattern": "therapeutic_mid", "match": "your feelings are valid",
-                   "position": "body", "deletable": False}]
 
 
 def _reply(content: str, done_reason: str) -> dict:
@@ -35,9 +34,10 @@ def _identity_rewrite(text):
     return coaching_filter._rewrite_identity_collapse(text)
 
 
+# (rewrite, the step name its [POSTGEN_EDIT] lines carry)
 _REWRITES = [
-    pytest.param(_coaching_rewrite, id="coaching_rewrite"),
-    pytest.param(_identity_rewrite, id="identity_rewrite"),
+    pytest.param(_coaching_rewrite, "coaching_rewrite", id="coaching_rewrite"),
+    pytest.param(_identity_rewrite, "identity_rewrite", id="identity_rewrite"),
 ]
 
 
@@ -49,28 +49,24 @@ def _run(rewrite, reply):
     return result, calls[0]
 
 
-@pytest.mark.parametrize("rewrite", _REWRITES)
-def test_rewrite_cut_at_the_cap_is_never_returned(rewrite):
+@pytest.mark.parametrize("rewrite, step", _REWRITES)
+def test_rewrite_cut_at_the_cap_is_never_returned(rewrite, step):
     result, _ = _run(rewrite, _reply("The release moved to Thursday because the", "length"))
     assert result == _ORIGINAL
 
 
-@pytest.mark.parametrize("rewrite", _REWRITES)
-def test_rewrite_request_turns_thinking_off_and_sets_the_context(rewrite):
+@pytest.mark.parametrize("rewrite, step", _REWRITES)
+def test_rewrite_request_turns_thinking_off_and_sets_the_context(rewrite, step):
     """Thinking tokens count against the 500-token cap, and an unset
     num_ctx leaves the context size to the server default."""
     from src.llm.aux_client import AUX_NUM_CTX
 
     _, kwargs = _run(rewrite, _reply("The release moved to Thursday.", "stop"))
-    assert kwargs.get("think") is False
-    assert "think" not in kwargs["options"]
+    assert _think_off(kwargs)
     assert kwargs["options"]["num_ctx"] == AUX_NUM_CTX
 
 
-@pytest.mark.parametrize("rewrite, step", [
-    pytest.param(_coaching_rewrite, "coaching_rewrite", id="coaching_rewrite"),
-    pytest.param(_identity_rewrite, "identity_rewrite", id="identity_rewrite"),
-])
+@pytest.mark.parametrize("rewrite, step", _REWRITES)
 @pytest.mark.parametrize("content, done_reason, reason", [
     pytest.param("SENTINEL_REWRITE cut at the", "length", "length", id="length"),
     pytest.param("   ", "stop", "empty", id="empty"),
@@ -89,8 +85,8 @@ def test_rejected_rewrite_logs_the_reason_not_the_text(rewrite, step, content, d
     assert _ORIGINAL not in caplog.text
 
 
-@pytest.mark.parametrize("rewrite", _REWRITES)
-def test_complete_rewrite_is_returned(rewrite):
+@pytest.mark.parametrize("rewrite, step", _REWRITES)
+def test_complete_rewrite_is_returned(rewrite, step):
     """Control: the same rewrite, finished normally, replaces the reply."""
     result, _ = _run(rewrite, _reply("The release moved to Thursday.", "stop"))
     assert result == "The release moved to Thursday."

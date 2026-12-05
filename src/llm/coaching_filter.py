@@ -51,6 +51,9 @@ _TAIL_WINDOW = 200
 # sentence to count as a standalone closing: whitespace and one connector.
 _SENTENCE_OPENING = re.compile(r"\s*(?:(?:so|and|but)\b,?\s*)?", re.IGNORECASE)
 
+# Options shared by the two Stage 2 rewrites (coaching, identity).
+_REWRITE_OPTIONS = {"temperature": 0.3, "num_predict": 500, "num_ctx": AUX_NUM_CTX}
+
 
 def _compile_patterns(pattern_strings: tuple[str, ...]) -> tuple[re.Pattern, ...]:
     """Compile a tuple of regex strings with IGNORECASE flag."""
@@ -94,11 +97,11 @@ _COACHING_CLOSINGS: tuple[re.Pattern, ...] = _compile_patterns((
     r"how does (?:that|this|it) feel",
     # Trailing softeners: qualifiers appended to undermine a stated
     # position, producing a hedged, coaching-tone close. Tail-anchored
-    # by the 200-char window in _detect_patterns().
+    # by the _TAIL_WINDOW search in _detect_patterns().
     r"though i(?:'d| would) still (?:bet|think|guess)",
     # B6 (v0.18.0 UAT 2026-05-11): engagement-style closing questions
     # that offer help instead of providing it. Tail-anchored by the
-    # 200-char window in _detect_patterns().
+    # _TAIL_WINDOW search in _detect_patterns().
     r"what(?:'s| is) the (?:issue|problem|thing|challenge)(?: you(?:'re| are))?(?: trying)? to (?:resolve|solve|address|figure out|work through|tackle)",
     r"is there (?:something|anything)(?: specific| in particular)? (?:you(?:'d| would) like to|that you(?:'d| would) want to)(?: (?:explore|discuss|share|focus on|talk about|dig into))",
     # B6 expansion (2026-05-14): "what's actually on/not on the list"
@@ -218,7 +221,7 @@ def _detect_patterns(text: str, is_emotional: bool, intent_class: str = "default
                 "deletable": True,
             })
 
-    # B7 circular dodges - tail-anchored, same 200-char window.
+    # B7 circular dodges - tail-anchored, same window.
     for pat in _CIRCULAR_DODGE_PATTERNS:
         m = pat.search(tail)
         if m:
@@ -297,13 +300,14 @@ def _apply_deletions(text: str, matches: list[dict]) -> str:
     result must be the original minus whole sentences, or the original is
     returned.
     """
+    tail_matches = [m for m in matches if m["deletable"] and m["position"] == "tail"]
+    if not tail_matches:
+        return text
+
     spans = edit_guard.sentence_spans(text)
     tail_start = max(0, len(text) - _TAIL_WINDOW)
     drop: set[int] = set()
-    for m in matches:
-        if not m["deletable"] or m["position"] != "tail":
-            continue
-
+    for m in tail_matches:
         pat = re.compile(re.escape(m["match"]), re.IGNORECASE)
         match_obj = pat.search(text, tail_start)
         if not match_obj:
@@ -323,18 +327,16 @@ def _apply_deletions(text: str, matches: list[dict]) -> str:
     if not edit_guard.is_whole_sentence_removal(text, result):
         edit_guard.log_edit("veto", "coaching_deletion", "not_whole_sentence", text, result)
         return text
-    original_len = len(text)
 
-    # Diagnostic: log when deletion strips >10% of the response so future
-    # mid-sentence-truncation reports can be diagnosed without a repro.
-    if matches and original_len > 0 and len(result) < original_len * 0.9:
-        deletable_matches = [m["match"] for m in matches if m["deletable"]]
+    # Diagnostic: log when deletion strips >10% of the response so a short
+    # reply can be traced to this step without a repro.
+    if len(result) < len(text) * 0.9:
         logger.info(
             "[COACHING_FILTER] deletion shortened response: "
             "original_len=%d result_len=%d patterns=%s",
-            original_len,
+            len(text),
             len(result),
-            deletable_matches,
+            [m["match"] for m in tail_matches],
         )
 
     return result
@@ -399,7 +401,7 @@ def _rewrite(text: str, matches: list[dict]) -> str:
             timeout_s=AUX_REWRITE_TIMEOUT_S,
             model=get_ember_auxiliary_model(),
             messages=[{"role": "user", "content": prompt}],
-            options={"temperature": 0.3, "num_predict": 500, "num_ctx": AUX_NUM_CTX},
+            options=dict(_REWRITE_OPTIONS),
             think=False,
         )
         return _accepted_rewrite("coaching_rewrite", text, response)
@@ -608,7 +610,7 @@ def _rewrite_identity_collapse(text: str) -> str:
             timeout_s=AUX_REWRITE_TIMEOUT_S,
             model=get_ember_auxiliary_model(),
             messages=[{"role": "user", "content": prompt}],
-            options={"temperature": 0.3, "num_predict": 500, "num_ctx": AUX_NUM_CTX},
+            options=dict(_REWRITE_OPTIONS),
             think=False,
         )
         return _accepted_rewrite("identity_rewrite", text, response)

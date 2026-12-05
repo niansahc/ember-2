@@ -72,6 +72,11 @@ AUX_VISION_TIMEOUT_S = 120
 AUX_FORMAT_TIMEOUT_S = 45
 # Lodestone value inference: thinking off, cap 100: about 17 s.
 AUX_LODESTONE_TIMEOUT_S = 30
+# Context size sent by the coaching rewrites. 8192 is what the local server
+# allocated for these calls when none was sent, so it changes no load; sent
+# explicitly, it no longer depends on the server default. It holds the prompt,
+# a reply at the 2048-token generation cap and a 500-token rewrite.
+AUX_NUM_CTX = 8192
 # Stage 3 client timeout, longer than its budget: the classifier's budget wait
 # caps the turn, and the abandoned call stays connected so a load can finish.
 # Uncapped JSON label, thinking off. Three times the 10 s load allowance.

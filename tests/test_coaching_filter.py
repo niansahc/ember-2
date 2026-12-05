@@ -152,10 +152,10 @@ def test_span_deletion_preserves_prior_sentence_when_closing_is_appended() -> No
     assert "let me know" not in result.lower()
 
 
-def test_span_deletion_preserves_prior_clause_when_closing_is_trailing() -> None:
-    """Regression for the UAT mid-sentence truncation: when a coaching
-    closing is appended as a trailing clause (after a comma or em-dash),
-    the prior clause must NOT be dropped along with it."""
+def test_deletion_vetoed_when_closing_is_a_trailing_clause() -> None:
+    """Regression for the UAT mid-sentence truncation: a coaching closing
+    appended as a trailing clause (after a comma) is not cut out, because
+    the cut leaves a sentence with no ending. The reply is kept whole."""
     from src.llm.coaching_filter import _apply_deletions
 
     text = (
@@ -168,26 +168,76 @@ def test_span_deletion_preserves_prior_clause_when_closing_is_trailing() -> None
         "position": "tail",
         "deletable": True,
     }]
-    result = _apply_deletions(text, matches)
-    # Prior clause survives, including "important when talking about loss"
-    assert "Sensitivity is important when talking about loss" in result
-    # The trailing comma is dropped along with the coaching closing
-    assert not result.endswith(",")
-    assert "let me know" not in result.lower()
+    assert _apply_deletions(text, matches) == text
 
 
-def test_span_deletion_drops_em_dash_connector() -> None:
+def test_deletion_vetoed_when_closing_follows_a_dash() -> None:
     from src.llm.coaching_filter import _apply_deletions
 
-    text = "I think the cat is fine — let me know if you want help."
+    text = "I think the cat is fine - let me know if you want help."
     matches = [{
         "pattern": "coaching_closing",
         "match": "let me know",
         "position": "tail",
         "deletable": True,
     }]
-    result = _apply_deletions(text, matches)
-    assert result == "I think the cat is fine"
+    assert _apply_deletions(text, matches) == text
+
+
+def test_deletion_vetoed_when_closing_starts_mid_sentence() -> None:
+    """A closing phrase that starts mid-sentence is never cut out: cutting
+    it leaves a sentence with no ending ("...Honestly, I would")."""
+    from src.llm.coaching_filter import _apply_deletions
+
+    text = (
+        "The schedule looks manageable this week. "
+        "Honestly, I would let me know what you need before Friday."
+    )
+    matches = [{
+        "pattern": "coaching_closing",
+        "match": "let me know what you need",
+        "position": "tail",
+        "deletable": True,
+    }]
+    assert _apply_deletions(text, matches) == text
+
+
+def test_deletion_only_looks_in_the_tail_window() -> None:
+    """The closing phrase also appears early in the reply. Only the tail
+    occurrence was detected, so only the tail sentence is removed and the
+    content before it survives."""
+    from src.llm.coaching_filter import _apply_deletions
+
+    body = (
+        "Let me know what you need is a phrase that shows up in a lot of "
+        "support scripts. The garden plan has three beds, and the north bed "
+        "gets the most light in the afternoon. Tomatoes go there, with basil "
+        "planted along the edge to keep the soil covered through summer."
+    )
+    text = body + " Let me know what you need."
+    matches = [{
+        "pattern": "coaching_closing",
+        "match": "Let me know what you need",
+        "position": "tail",
+        "deletable": True,
+    }]
+    assert _apply_deletions(text, matches) == body
+
+
+def test_standalone_circular_dodge_sentence_is_removed() -> None:
+    """Positive control for the veto tests: a dodge that opens its own
+    closing sentence is removed whole."""
+    from src.llm.coaching_filter import _apply_deletions
+
+    body = "The migration runs in two passes and the second one is optional."
+    text = body + " We're discussing what we're discussing."
+    matches = [{
+        "pattern": "circular_dodge",
+        "match": "We're discussing what we're discussing",
+        "position": "tail",
+        "deletable": True,
+    }]
+    assert _apply_deletions(text, matches) == body
 
 
 def test_span_deletion_no_match_returns_text_unchanged() -> None:
@@ -683,9 +733,10 @@ class TestB6B7FilterIntegration:
         # The substantive body must survive.
         assert "src/context/" in result
 
-    def test_b7_filter_strips_circular_dodge_tail(self):
-        """filter_coaching_frame removes the circular-dodge tail on a
-        B7-matching response."""
+    def test_b7_filter_keeps_circular_dodge_that_starts_mid_sentence(self):
+        """A circular dodge that starts mid-sentence is not cut out:
+        the cut would leave "...but for now, well" with no ending. The
+        reply is kept whole."""
         from unittest.mock import patch
         from src.llm.coaching_filter import filter_coaching_frame
         body = (
@@ -707,6 +758,4 @@ class TestB6B7FilterIntegration:
                 text, intent_class="default", is_conversational=False,
             )
 
-        assert "discussing what we" not in result.lower(), (
-            f"B7 circular-dodge tail not stripped: {result!r}"
-        )
+        assert result == text

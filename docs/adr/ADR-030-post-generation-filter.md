@@ -18,12 +18,14 @@ Implement a two-stage post-generation filter in `src/llm/coaching_filter.py`.
 - Regex/string matching for coaching-frame closings and identity collapse strings.
 - Fires on emotional/relational intent only — factual and retrieval responses bypass Stage 1.
 - Detections result in either deletion (when the pattern can be cleanly removed) or escalation to Stage 2.
+- Amendment (2026-12): deletion removes whole sentences only. A deletable tail pattern is removed with its sentence when the pattern opens that sentence; when it starts mid-sentence, the deletion is vetoed and the reply kept as generated (`src/llm/edit_guard.py`, logged as `[POSTGEN_EDIT] veto`). A cut inside a sentence left replies ending mid-thought.
 
 ### Stage 2: Small Model Rewrite
 
 - Fires only when Stage 1 detects a pattern requiring natural language rewriting rather than simple deletion.
 - Uses a small, fast model call to rewrite the flagged segment while preserving meaning.
 - Does not fire on clean deletions.
+- Amendment (2026-12): the rewrite runs with thinking off and an explicit context size. A rewrite that stopped at its output cap (`done_reason=length`), is empty, or is more than twice as long as the reply is rejected and the reply kept (`[POSTGEN_EDIT] reject`).
 
 ### Pipeline Placement
 

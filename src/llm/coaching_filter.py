@@ -24,8 +24,10 @@ from pathlib import Path
 from typing import Any
 
 from src.core.timestamps import utc_log_timestamp_source
+from src.llm import edit_guard
 from src.llm.aux_client import (
     AUX_CHECK_TIMEOUT_S,
+    AUX_NUM_CTX,
     AUX_REWRITE_TIMEOUT_S,
     aux_chat,
 )
@@ -40,6 +42,14 @@ _log_timestamps = utc_log_timestamp_source()
 
 # Intent classes that trigger the filter.
 _EMOTIONAL_INTENTS = frozenset({"reflective", "default"})
+
+# Tail-anchored patterns are searched for in the last this-many chars, and
+# deletion looks for them in the same window.
+_TAIL_WINDOW = 200
+
+# What may come between the start of a sentence and a closing phrase for the
+# sentence to count as a standalone closing: whitespace and one connector.
+_SENTENCE_OPENING = re.compile(r"\s*(?:(?:so|and|but)\b,?\s*)?", re.IGNORECASE)
 
 
 def _compile_patterns(pattern_strings: tuple[str, ...]) -> tuple[re.Pattern, ...]:
@@ -196,8 +206,8 @@ def _detect_patterns(text: str, is_emotional: bool, intent_class: str = "default
 
     matches: list[dict] = []
 
-    # Coaching closings — check the last 200 chars
-    tail = text[-200:] if len(text) > 200 else text
+    # Coaching closings: check the last _TAIL_WINDOW chars
+    tail = text[-_TAIL_WINDOW:]
     for pat in _COACHING_CLOSINGS:
         m = pat.search(tail)
         if m:
@@ -277,51 +287,43 @@ def _detect_patterns(text: str, is_emotional: bool, intent_class: str = "default
 # ---------------------------------------------------------------------------
 
 def _apply_deletions(text: str, matches: list[dict]) -> str:
-    """Remove deletable coaching patterns by span (not by sentence).
+    """Remove each deletable tail pattern by removing its whole sentence.
 
-    Previous behavior split on sentence terminators and dropped the entire
-    sentence containing the match. That was correct only when the coaching
-    closing stood alone as its own sentence; when it sat as a trailing
-    clause inside a longer sentence ("...so let me know if you want to
-    talk"), the split-and-drop removed the prior content too — producing
-    mid-sentence truncations like "Sensitivity is important when talking
-    about loss, especially" with the rest of the sentence gone.
-
-    New behavior: find the match span and trim from the start of the span
-    backward through any preceding whitespace and a single connector
-    (comma, semicolon, em-dash) to the prior word/sentence boundary,
-    then drop the span and everything after it. Preserves the prior
-    sentence intact in the common "appended closing" case AND avoids
-    the truncation when the closing was a trailing clause.
+    A match is looked up in the same tail window _detect_patterns searched,
+    never earlier in the reply. Its sentence is removed only when the match
+    opens it (after an optional "So" / "And" / "But"): the sentence is then
+    a standalone closing. A match that starts mid-sentence is vetoed and the
+    text kept, because cutting it leaves a sentence with no ending. The
+    result must be the original minus whole sentences, or the original is
+    returned.
     """
-    result = text
-    original_len = len(text)
+    spans = edit_guard.sentence_spans(text)
+    tail_start = max(0, len(text) - _TAIL_WINDOW)
+    drop: set[int] = set()
     for m in matches:
-        if not m["deletable"]:
-            continue
-
-        if m["position"] != "tail":
+        if not m["deletable"] or m["position"] != "tail":
             continue
 
         pat = re.compile(re.escape(m["match"]), re.IGNORECASE)
-        match_obj = pat.search(result)
+        match_obj = pat.search(text, tail_start)
         if not match_obj:
             continue
 
-        cut = match_obj.start()
-        # Walk back over whitespace immediately before the match.
-        while cut > 0 and result[cut - 1].isspace():
-            cut -= 1
-        # If a single connector punctuation precedes (comma / semicolon /
-        # em-dash variants), drop it too — leaving "...prior," or
-        # "...prior —" looks ugly. Stop at sentence terminators (.!?) so
-        # the prior sentence stays terminated.
-        if cut > 0 and result[cut - 1] in ",;—–-":
-            cut -= 1
-            while cut > 0 and result[cut - 1].isspace():
-                cut -= 1
+        index = next(i for i, (start, end) in enumerate(spans)
+                     if start <= match_obj.start() < end)
+        if not _SENTENCE_OPENING.fullmatch(text[spans[index][0]:match_obj.start()]):
+            edit_guard.log_edit("veto", "coaching_deletion", "mid_sentence", text, text)
+            continue
+        drop.add(index)
 
-        result = result[:cut].rstrip()
+    if not drop:
+        return text
+    result = "".join(text[start:end] for i, (start, end) in enumerate(spans)
+                     if i not in drop).strip()
+    if not edit_guard.is_whole_sentence_removal(text, result):
+        edit_guard.log_edit("veto", "coaching_deletion", "not_whole_sentence", text, result)
+        return text
+    original_len = len(text)
 
     # Diagnostic: log when deletion strips >10% of the response so future
     # mid-sentence-truncation reports can be diagnosed without a repro.
@@ -347,6 +349,26 @@ def _needs_rewrite(matches: list[dict]) -> bool:
     return any(not m["deletable"] for m in matches)
 
 
+def _accepted_rewrite(step: str, text: str, response) -> str:
+    """The rewritten reply, or the original text when the rewrite is unusable.
+
+    A rewrite replaces the whole reply, so one the model stopped at the output
+    cap (done_reason=length) would ship a reply cut mid-sentence. Empty and
+    drastically longer rewrites are rejected as before.
+    """
+    rewritten = response["message"]["content"].strip()
+    if response.get("done_reason") == "length":
+        reason = "length"
+    elif not rewritten:
+        reason = "empty"
+    elif len(rewritten) > len(text) * 2:
+        reason = "too_long"
+    else:
+        return rewritten
+    edit_guard.log_edit("reject", step, reason, text, rewritten)
+    return text
+
+
 def _rewrite(text: str, matches: list[dict]) -> str:
     """Call the smallest available Ollama model to rewrite the response.
 
@@ -369,23 +391,18 @@ def _rewrite(text: str, matches: list[dict]) -> str:
             f"Original response:\n{text}"
         )
 
-        # Thinking stays on (no think kwarg): measured without it, the rewrite
-        # left the detected coaching phrases in place more often.
+        # think=False: with thinking on, the thinking tokens spent the
+        # 500-token cap and the rewrite stopped at it (2 of 2 rewrites in the
+        # 2026-12-01 live run), cutting the reply mid-sentence.
         response = aux_chat(
             tag="COACHING_FILTER", step="rewrite",
             timeout_s=AUX_REWRITE_TIMEOUT_S,
             model=get_ember_auxiliary_model(),
             messages=[{"role": "user", "content": prompt}],
-            options={"temperature": 0.3, "num_predict": 500},
+            options={"temperature": 0.3, "num_predict": 500, "num_ctx": AUX_NUM_CTX},
+            think=False,
         )
-        rewritten = response["message"]["content"].strip()
-
-        # Sanity check: rewrite should not be empty or drastically longer
-        if not rewritten or len(rewritten) > len(text) * 2:
-            logger.warning("[COACHING_FILTER] Rewrite rejected - empty or too long")
-            return text
-
-        return rewritten
+        return _accepted_rewrite("coaching_rewrite", text, response)
 
     except Exception as exc:
         logger.warning("[COACHING_FILTER] Stage 2 rewrite failed (non-fatal): %s", type(exc).__name__)
@@ -591,16 +608,10 @@ def _rewrite_identity_collapse(text: str) -> str:
             timeout_s=AUX_REWRITE_TIMEOUT_S,
             model=get_ember_auxiliary_model(),
             messages=[{"role": "user", "content": prompt}],
-            options={"temperature": 0.3, "num_predict": 500},
+            options={"temperature": 0.3, "num_predict": 500, "num_ctx": AUX_NUM_CTX},
             think=False,
         )
-        rewritten = response["message"]["content"].strip()
-
-        if not rewritten or len(rewritten) > len(text) * 2:
-            logger.warning("[COACHING_FILTER] Identity rewrite rejected - empty or too long")
-            return text
-
-        return rewritten
+        return _accepted_rewrite("identity_rewrite", text, response)
 
     except Exception as exc:
         logger.warning("[COACHING_FILTER] Identity rewrite failed (non-fatal): %s", type(exc).__name__)

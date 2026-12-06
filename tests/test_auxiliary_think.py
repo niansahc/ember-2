@@ -10,12 +10,16 @@ inputs (latency, empty replies, output validity):
 
   think=False  coaching_filter._check_semantic_identity_collapse,
                coaching_filter._rewrite_identity_collapse,
+               coaching_filter._rewrite,
                LLMAdapter._summarize_with_plain_prompt,
                LLMAdapter._call_model_with_prompt,
                generate_reflection._llm_synthesize,
                StateExtractor._do_extract
-  thinking on  coaching_filter._rewrite,
-               session_reflection.generate_session_reflection
+  thinking on  session_reflection.generate_session_reflection
+
+coaching_filter._rewrite ran with thinking on until the thinking tokens were
+found spending its 500-token cap (2 of 2 rewrites stopped at the cap in the
+2026-12-01 live run), which cut the rewritten reply mid-sentence.
 
 Every ollama.chat call is patched; nothing reaches the Ollama server.
 """
@@ -107,10 +111,10 @@ _THINK_OFF_SITES = [
     pytest.param(_run_review, "src.llm.adapter.ollama.chat", "{}", id="constitutional_review"),
     pytest.param(_run_monthly_synthesis, "ollama.chat", "Synthetic synthesis.", id="monthly_synthesis"),
     pytest.param(_run_state_extract, "src.state.state_extractor.ollama.chat", '{"extractions": []}', id="state_extract"),
+    pytest.param(_run_coaching_rewrite, "ollama.chat", "Synthetic body text.", id="coaching_rewrite"),
 ]
 
 _THINKING_SITES = [
-    pytest.param(_run_coaching_rewrite, "ollama.chat", "Synthetic body text.", id="coaching_rewrite"),
     pytest.param(_run_session_reflection, "src.reflection.session_reflection.ollama.chat", "Synthetic reflection.", id="session_reflection"),
 ]
 
@@ -183,7 +187,6 @@ def test_control_identity_check_is_always_no_while_thinking():
 
 # (path under src/, enclosing function) -> why the call sends no think kwarg
 _THINK_UNSET_ALLOWED = {
-    ("llm/coaching_filter.py", "_rewrite"): "measured: thinking removes more coaching phrases",
     ("reflection/session_reflection.py", "generate_session_reflection"): "measured: no gain, background, no budget",
     ("llm/vision_service.py", "analyze"): "vision model, not an auxiliary text call",
     ("onboarding/service.py", "_format_answer"): "not yet measured",

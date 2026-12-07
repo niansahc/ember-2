@@ -336,7 +336,7 @@ def _apply_deletions(text: str, matches: list[dict]) -> str:
             "original_len=%d result_len=%d patterns=%s",
             len(text),
             len(result),
-            [m["match"] for m in tail_matches],
+            [m["pattern"] for m in tail_matches],
         )
 
     return result
@@ -415,6 +415,9 @@ def _rewrite(text: str, matches: list[dict]) -> str:
 # Logging
 # ---------------------------------------------------------------------------
 
+# What a changed reply went through, by the stage that logged it.
+_STAGE_ACTIONS = {0: "replace", 1: "delete", 2: "rewrite"}
+
 def _log_intervention(
     intent_class: str,
     matches: list[dict],
@@ -422,26 +425,30 @@ def _log_intervention(
     result: str,
     stage: int,
 ) -> None:
-    """Log filter intervention to the safety logs directory."""
+    """Log a filter intervention to logs/coaching_filter/, metadata only.
+
+    A reply that draws on the vault is vault content, so the entry carries
+    pattern labels and lengths, never the reply, the rewrite, or the text a
+    pattern matched (a match can capture any span of the reply).
+    """
     try:
         _LOG_DIR.mkdir(parents=True, exist_ok=True)
 
         timestamp = _log_timestamps.next()
+        changed = result != original
         payload = {
             "timestamp": timestamp,
             "intent_class": intent_class,
             "stage": stage,
-            "patterns": matches,
-            "original_segment": original[:500],
-            "rewritten_segment": result[:500] if result != original else None,
-            "changed": result != original,
+            "action": _STAGE_ACTIONS.get(stage, "unknown") if changed else "unchanged",
+            "patterns": [{"pattern": m["pattern"]} for m in matches],
+            "length_before": len(original),
+            "length_after": len(result),
+            "changed": changed,
         }
 
         file_path = _LOG_DIR / f"{timestamp}.json"
-        file_path.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        file_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         logger.info("[COACHING_FILTER] Logged intervention: %s patterns, stage %d", len(matches), stage)
 
     except Exception as exc:

@@ -151,13 +151,11 @@ class VisionService:
                 _log_vision(
                     "vision_success",
                     description_chars=len(description),
-                    description_preview=description[:80],
                 )
             else:
                 _log_vision(
                     "vision_success",
                     description_chars=0,
-                    description_preview="",
                 )
             return description.strip()
         except Exception as exc:
@@ -165,6 +163,5 @@ class VisionService:
             _log_vision(
                 "vision_failure",
                 exception_type=type(exc).__name__,
-                exception_message=str(exc),
             )
             return ""

@@ -283,7 +283,9 @@ def _log_detection(
         "pattern_class": pattern_class,
         "result": result,
         "entropy": round(entropy, 4),
-        "evidence": evidence[:200],
+        # Evidence is model output about the reply (or exception text), so
+        # only its length is logged.
+        "evidence_len": len(evidence),
         "intent_class": intent_class,
     }
     if jaccard is not None:

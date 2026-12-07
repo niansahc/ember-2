@@ -169,7 +169,7 @@ def run_post_gen_pipeline(
     )
     if stripped:
         stripped_sources = stripped
-        logger.info("[POSTGEN] stripped fabricated sources: %s", stripped)
+        logger.info("[POSTGEN] stripped fabricated sources: %d", len(stripped))
 
     if is_refusal:
         logger.info("[POSTGEN] constitutional refusal kept as written: "
@@ -265,10 +265,9 @@ def run_post_gen_pipeline(
         )
         if stripped_urls:
             logger.info(
-                "[POSTGEN] stripped fabricated urls (%d stripped, %d kept): %s",
+                "[POSTGEN] stripped fabricated urls (%d stripped, %d kept)",
                 len(stripped_urls),
                 len(kept_urls),
-                stripped_urls,
             )
     except Exception as exc:
         logger.warning(

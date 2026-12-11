@@ -148,15 +148,7 @@ class VisionService:
                     len(description),
                     len(image_data),
                 )
-                _log_vision(
-                    "vision_success",
-                    description_chars=len(description),
-                )
-            else:
-                _log_vision(
-                    "vision_success",
-                    description_chars=0,
-                )
+            _log_vision("vision_success", description_chars=len(description))
             return description.strip()
         except Exception as exc:
             logger.warning("[VISION] Preprocessor failed (non-fatal): %s", type(exc).__name__)

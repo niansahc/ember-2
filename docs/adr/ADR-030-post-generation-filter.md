@@ -35,10 +35,11 @@ Post-generation, pre-stream. Runs after the model generates a response and befor
 
 All interventions are logged with:
 - Intent class (emotional, relational, etc.)
-- Pattern matched
-- Original segment
-- Rewritten segment (if Stage 2 fired)
-- Stage fired (1 or 2)
+- Pattern matched (label only)
+- Stage fired (0, 1 or 2) and the action taken (replace, delete, rewrite, or unchanged)
+- Reply length before and after
+
+Amendment (2026-12): the log is metadata only. It used to carry the original and rewritten segments and the matched text; a reply drawing on the vault is vault content, so no reply, rewrite or matched text is written to `logs/coaching_filter/`.
 
 ### Judge Call Separation
 

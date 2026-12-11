@@ -3286,7 +3286,7 @@ Two-stage post-generation filter in `src/llm/coaching_filter.py`. Catches coachi
 - **Stage 1:** Pattern matcher for coaching-frame closings and identity collapse strings. Fires on emotional/relational intent only.
 - **Stage 2:** Small model rewrite call. Fires only when Stage 1 detects a pattern requiring natural language rewriting rather than deletion.
 - **Placement:** Post-generation, pre-stream. After grounding verification (ADR-019), before final delivery.
-- **Logging:** Intent class, pattern matched, original segment, rewritten segment, stage fired.
+- **Logging:** Metadata only: intent class, pattern labels, stage fired, action, reply length before and after. No reply, rewrite or matched text.
 - **Judge separation:** Flag detection and dimensional scoring use separate judge calls to prevent interference.
 
 See ADR-030 for full design.

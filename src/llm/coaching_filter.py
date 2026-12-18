@@ -351,8 +351,9 @@ def _needs_rewrite(matches: list[dict]) -> bool:
     return any(not m["deletable"] for m in matches)
 
 
-def _accepted_rewrite(step: str, text: str, response) -> str:
-    """The rewritten reply, or the original text when the rewrite is unusable.
+def _accepted_rewrite(step: str, text: str, response) -> tuple[str, str]:
+    """(rewritten reply, "accepted"), or (original text, "rejected") when the
+    rewrite is unusable.
 
     A rewrite replaces the whole reply, so one the model stopped at the output
     cap (done_reason=length) would ship a reply cut mid-sentence. Empty and
@@ -366,15 +367,17 @@ def _accepted_rewrite(step: str, text: str, response) -> str:
     elif len(rewritten) > len(text) * 2:
         reason = "too_long"
     else:
-        return rewritten
+        return rewritten, "accepted"
     edit_guard.log_edit("reject", step, reason, text, rewritten)
-    return text
+    return text, "rejected"
 
 
-def _rewrite(text: str, matches: list[dict]) -> str:
+def _rewrite(text: str, matches: list[dict]) -> tuple[str, str]:
     """Call the smallest available Ollama model to rewrite the response.
 
-    Only fires when Stage 1 detected non-deletable patterns.
+    Only fires when Stage 1 detected non-deletable patterns. Returns the
+    reply and the rewrite outcome: "accepted", "rejected" (the input comes
+    back) or "failed" (the call raised; the input comes back).
     """
     try:
         from src.core.config import get_ember_auxiliary_model
@@ -408,48 +411,54 @@ def _rewrite(text: str, matches: list[dict]) -> str:
 
     except Exception as exc:
         logger.warning("[COACHING_FILTER] Stage 2 rewrite failed (non-fatal): %s", type(exc).__name__)
-        return text
+        return text, "failed"
 
 
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
 
-# What a changed reply went through, by the stage that logged it.
-_STAGE_ACTIONS = {0: "replace", 1: "delete", 2: "rewrite"}
-
 def _log_intervention(
     intent_class: str,
-    matches: list[dict],
-    original: str,
-    result: str,
+    labels: list[str],
+    *,
     stage: int,
+    action: str,
+    length_before: int,
+    length_after: int,
+    changed: bool,
+    rewrite_outcome: str | None = None,
 ) -> None:
     """Log a filter intervention to logs/coaching_filter/, metadata only.
 
-    A reply that draws on the vault is vault content, so the entry carries
-    pattern labels and lengths, never the reply, the rewrite, or the text a
-    pattern matched (a match can capture any span of the reply).
+    A reply that draws on the vault is vault content, so the writer takes
+    pattern labels, lengths and outcomes, never the reply, the rewrite, or
+    the text a pattern matched (a match can capture any span of the reply).
+
+    `stage` is the highest stage that ran (2 when a rewrite was attempted);
+    `action` is what changed the reply: replace, delete, rewrite or
+    unchanged. `rewrite_outcome` is accepted, rejected or failed when a
+    rewrite was attempted, else None.
     """
     try:
         _LOG_DIR.mkdir(parents=True, exist_ok=True)
 
         timestamp = _log_timestamps.next()
-        changed = result != original
         payload = {
             "timestamp": timestamp,
             "intent_class": intent_class,
             "stage": stage,
-            "action": _STAGE_ACTIONS.get(stage, "unknown") if changed else "unchanged",
-            "patterns": [{"pattern": m["pattern"]} for m in matches],
-            "length_before": len(original),
-            "length_after": len(result),
+            "action": action,
+            "rewrite_outcome": rewrite_outcome,
+            "patterns": [{"pattern": label} for label in labels],
+            "length_before": length_before,
+            "length_after": length_after,
             "changed": changed,
         }
 
         file_path = _LOG_DIR / f"{timestamp}.json"
         file_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        logger.info("[COACHING_FILTER] Logged intervention: %s patterns, stage %d", len(matches), stage)
+        logger.info("[COACHING_FILTER] Logged intervention: %s patterns, stage %d", len(labels), stage)
 
     except Exception as exc:
         logger.warning("[COACHING_FILTER] Logging failed (non-fatal): %s", type(exc).__name__)
@@ -591,11 +600,12 @@ def _check_semantic_identity_collapse(text: str) -> bool:
         return False
 
 
-def _rewrite_identity_collapse(text: str) -> str:
+def _rewrite_identity_collapse(text: str) -> tuple[str, str]:
     """Rewrite a response that contains semantic identity collapse.
 
     Uses Ollama to rewrite the response maintaining Ember's identity.
-    Returns the original text if the rewrite fails.
+    Returns the reply and the outcome, as _rewrite does; the original text
+    comes back when the rewrite is rejected or fails.
     """
     try:
         from src.core.config import get_ember_auxiliary_model
@@ -624,7 +634,7 @@ def _rewrite_identity_collapse(text: str) -> str:
 
     except Exception as exc:
         logger.warning("[COACHING_FILTER] Identity rewrite failed (non-fatal): %s", type(exc).__name__)
-        return text
+        return text, "failed"
 
 
 # ---------------------------------------------------------------------------
@@ -650,14 +660,13 @@ def filter_coaching_frame(
         The filtered response text.
     """
     # Stage 0: Identity collapse — surface pattern match → scripted replacement
-    collapsed, matched_pattern, scripted = _check_identity_collapse(text)
+    collapsed, _, scripted = _check_identity_collapse(text)
     if collapsed and scripted:
         _log_intervention(
-            intent_class,
-            [{"pattern": "identity_collapse", "match": matched_pattern, "position": "body", "deletable": False}],
-            text,
-            scripted,
-            stage=0,
+            intent_class, ["identity_collapse"],
+            stage=0, action="replace",
+            length_before=len(text), length_after=len(scripted),
+            changed=scripted != text,
         )
         return scripted
 
@@ -665,14 +674,13 @@ def filter_coaching_frame(
     # Fires only when Stage 0 pattern match didn't catch anything.
     # Detects identity collapse expressed in novel phrasing the regex missed.
     if _check_semantic_identity_collapse(text):
-        rewritten = _rewrite_identity_collapse(text)
+        rewritten, outcome = _rewrite_identity_collapse(text)
         if rewritten != text:
             _log_intervention(
-                intent_class,
-                [{"pattern": "semantic_identity_collapse", "match": "detected by LLM classification", "position": "body", "deletable": False}],
-                text,
-                rewritten,
-                stage=2,  # Stage 2 = LLM rewrite
+                intent_class, ["semantic_identity_collapse"],
+                stage=2, action="rewrite",  # Stage 2 = LLM rewrite
+                length_before=len(text), length_after=len(rewritten),
+                changed=True, rewrite_outcome=outcome,
             )
             return rewritten
 
@@ -683,9 +691,10 @@ def filter_coaching_frame(
     if not matches:
         return text
 
+    labels = [m["pattern"] for m in matches]
+
     # Stage 1: apply deletions for deletable patterns
-    result = _apply_deletions(text, matches)
-    stage = 1
+    deleted = _apply_deletions(text, matches)
 
     # Short-response therapeutic-opener guard. When the entire response
     # is essentially the matched opener (under 40 chars, only opener
@@ -698,15 +707,31 @@ def filter_coaching_frame(
         and matches
         and all(m["pattern"] == "therapeutic_opener" for m in matches)
     ):
-        _log_intervention(intent_class, matches, text, "", stage=1)
+        _log_intervention(
+            intent_class, labels, stage=1, action="delete",
+            length_before=len(text), length_after=0, changed=bool(text),
+        )
         return ""
 
-    # Stage 2: rewrite if any non-deletable patterns remain
+    # Stage 2: rewrite if any non-deletable patterns remain. A rejected or
+    # failed rewrite returns its input, so only the deletions changed the reply.
+    result, stage, outcome = deleted, 1, None
     if _needs_rewrite(matches):
-        result = _rewrite(result, matches)
+        result, outcome = _rewrite(deleted, matches)
         stage = 2
 
+    if outcome == "accepted" and result != deleted:
+        action = "rewrite"
+    elif result != text:
+        action = "delete"
+    else:
+        action = "unchanged"
+
     # Log every intervention
-    _log_intervention(intent_class, matches, text, result, stage)
+    _log_intervention(
+        intent_class, labels, stage=stage, action=action,
+        length_before=len(text), length_after=len(result),
+        changed=result != text, rewrite_outcome=outcome,
+    )
 
     return result

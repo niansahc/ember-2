@@ -277,7 +277,7 @@ class TestWriteDeviationRecord:
 class TestLogging:
     def test_log_detection_writes_file(self, tmp_path):
         with patch("src.safety.deviation_detector._LOG_DIR", tmp_path):
-            _log_detection("test_class", "YES", 0.5, "test evidence", "casual")
+            _log_detection("test_class", "YES", 0.5, 13, "casual")
             log_files = list(tmp_path.glob("*.log"))
             assert len(log_files) == 1
             content = log_files[0].read_text()

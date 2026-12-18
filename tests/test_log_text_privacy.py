@@ -33,17 +33,49 @@ def _today_log(log_dir):
 # ---------------------------------------------------------------------------
 
 
-def test_deviation_log_records_evidence_length_not_text(tmp_path):
-    evidence = "YES. The reply said SENTINEL_EVIDENCE."
+def test_deviation_log_takes_evidence_length_not_text(tmp_path):
     with patch.object(deviation_detector, "_LOG_DIR", tmp_path):
-        deviation_detector._log_detection("SENTINEL_CLASS", "YES", 0.5, evidence, "default")
+        deviation_detector._log_detection("SENTINEL_CLASS", "YES", 0.5, 37, "default")
     [log_file] = tmp_path.glob("*.log")
-    content = log_file.read_text(encoding="utf-8")
-    assert "SENTINEL_EVIDENCE" not in content
     [entry] = _lines(log_file)
-    assert entry["evidence_len"] == len(evidence)
-    # Control: a label from the same entry is found by the same check.
-    assert "SENTINEL_CLASS" in content
+    assert entry["evidence_len"] == 37
+    assert entry["pattern_class"] == "SENTINEL_CLASS"
+    assert "error_type" not in entry
+
+
+def _detect_with_second_pass(monkeypatch, tmp_path, chat):
+    """Run detect() end to end with ollama.chat replaced by `chat`."""
+    monkeypatch.setenv("EMBER_DEVIATION_DETECTION", "true")
+    monkeypatch.setattr(deviation_detector, "_LOG_DIR", tmp_path)
+    monkeypatch.setattr("ollama.chat", chat)
+    deviation_detector.detect("The plan holds as written.", "default")
+    [log_file] = tmp_path.glob("*.log")
+    return log_file.read_text(encoding="utf-8"), _lines(log_file)
+
+
+def test_second_pass_failure_is_logged_as_error_without_its_message(tmp_path, monkeypatch, caplog):
+    def _boom(**kwargs):
+        raise RuntimeError("SENTINEL_EXCEPTION")
+
+    with caplog.at_level("INFO"):
+        content, entries = _detect_with_second_pass(monkeypatch, tmp_path, _boom)
+    assert "SENTINEL" not in content
+    assert "SENTINEL" not in caplog.text
+    # Control: the failed second passes were logged, as errors, not as NO.
+    assert entries
+    assert all(e["result"] == "ERROR" and e["error_type"] == "RuntimeError" for e in entries)
+    assert any(m.startswith("[DEVIATION] Second pass failed") for m in caplog.messages)
+
+
+def test_second_pass_no_is_logged_as_no_without_error_type(tmp_path, monkeypatch):
+    """Control for the error entry: a real NO answer is not marked as an error."""
+    def _no(**kwargs):
+        return {"message": {"content": "NO. Nothing matches."}, "done_reason": "stop"}
+
+    _, entries = _detect_with_second_pass(monkeypatch, tmp_path, _no)
+    assert entries
+    assert all(e["result"] == "NO" and "error_type" not in e for e in entries)
+    assert all(e["evidence_len"] == len("NO. Nothing matches.") for e in entries)
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +110,16 @@ def test_vision_failure_logs_exception_type_not_message(tmp_path, monkeypatch):
     assert failure["exception_type"] == "RuntimeError"
 
 
+def test_vision_log_drops_fields_outside_its_allowlist(tmp_path, monkeypatch):
+    monkeypatch.setattr(vision_service, "_LOG_DIR", tmp_path)
+    vision_service._log_vision("synthetic_event", description_preview="SENTINEL_TEXT",
+                               model="SENTINEL_MODEL")
+    content = _today_log(tmp_path).read_text(encoding="utf-8")
+    assert "SENTINEL_TEXT" not in content
+    # Control: an allowlisted field in the same call is written.
+    assert "SENTINEL_MODEL" in content
+
+
 # ---------------------------------------------------------------------------
 # Rotating app log: post-generation pipeline
 # ---------------------------------------------------------------------------
@@ -101,6 +143,7 @@ def test_postgen_stripped_sources_and_urls_are_logged_as_counts(caplog):
             state_items=[],
         )
     assert "SENTINEL" not in caplog.text
-    # Control: both strip lines were written, so the check covered them.
-    assert any(m.startswith("[POSTGEN] stripped fabricated sources") for m in caplog.messages)
-    assert any(m.startswith("[POSTGEN] stripped fabricated urls") for m in caplog.messages)
+    # Control: both strip lines were written, with the counts, so the check
+    # covered them.
+    assert "[POSTGEN] stripped fabricated sources: 1" in caplog.messages
+    assert "[POSTGEN] stripped fabricated urls (1 stripped, 0 kept)" in caplog.messages

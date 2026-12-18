@@ -36,10 +36,11 @@ Post-generation, pre-stream. Runs after the model generates a response and befor
 All interventions are logged with:
 - Intent class (emotional, relational, etc.)
 - Pattern matched (label only)
-- Stage fired (0, 1 or 2) and the action taken (replace, delete, rewrite, or unchanged)
+- Highest stage that ran (0, 1 or 2; 2 when a rewrite was attempted) and the action that changed the reply (replace, delete, rewrite, or unchanged). The action is rewrite only when the rewrite was accepted; a rejected or failed rewrite leaves delete or unchanged.
+- Rewrite outcome when a rewrite was attempted (accepted, rejected, failed), else null
 - Reply length before and after
 
-Amendment (2026-12): the log is metadata only. It used to carry the original and rewritten segments and the matched text; a reply drawing on the vault is vault content, so no reply, rewrite or matched text is written to `logs/coaching_filter/`.
+Amendment (2026-12): the log is metadata only. It used to carry the original and rewritten segments and the matched text; a reply drawing on the vault is vault content, so no reply, rewrite or matched text is written to `logs/coaching_filter/`. The writer takes labels, lengths and outcomes only, so a call site cannot pass it text.
 
 ### Judge Call Separation
 

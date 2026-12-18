@@ -162,6 +162,8 @@ On skipped or NO result:
 - Do not write to vault
 - Log detection attempt to logs/deviation/ (separate from safety review logs)
 
+Amendment (2026-12): the logs/deviation/ entry is metadata only. It carries the second-pass evidence length (`evidence_len`), never the evidence text. A second pass that fails is logged as `result: ERROR` with `error_type` (the exception type name), not as NO.
+
 Append-only compliant. No hard deletes.
 
 ### 8. Retrieval Weighting — Option A

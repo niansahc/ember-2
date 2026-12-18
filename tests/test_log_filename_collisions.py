@@ -106,10 +106,12 @@ def _coaching(monkeypatch, tmp_path):
     _fresh_source(monkeypatch, coaching_filter)
     return lambda: coaching_filter._log_intervention(
         intent_class="default",
-        matches=[{"pattern": "synthetic_pattern"}],
-        original="Synthetic original segment.",
-        result="Synthetic rewritten segment.",
+        labels=["synthetic_pattern"],
         stage=1,
+        action="delete",
+        length_before=27,
+        length_after=20,
+        changed=True,
     )
 
 

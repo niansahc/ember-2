@@ -139,6 +139,7 @@ def _llm_synthesize(selected: list[dict], prompt_template: str, source_label: st
     import ollama
     from src.core.config import get_ember_auxiliary_model
     from src.llm import generation_telemetry as telemetry
+    from src.llm.context_size import num_ctx_for
 
     # Shuffle to counteract recency bias (CLAUDE.md prompt writing standards)
     shuffled = list(selected)
@@ -171,11 +172,12 @@ def _llm_synthesize(selected: list[dict], prompt_template: str, source_label: st
 
     # Call the LLM
     try:
+        model = get_ember_auxiliary_model()
         response = telemetry.timed_chat(
             ollama.chat, tag="REFLECTION", step="synthesis",
-            model=get_ember_auxiliary_model(),
+            model=model,
             messages=[{"role": "user", "content": prompt}],
-            options={"temperature": 0.4, "num_predict": 800},
+            options={"temperature": 0.4, "num_predict": 800, "num_ctx": num_ctx_for(model)},
             # think=False: thinking spent most of the 800 tokens and the
             # synthesis came back truncated. The prompt's step-by-step
             # instruction does not surface as reasoning text in the reply.

@@ -579,6 +579,13 @@ def get_ollama_base_url() -> str:
     return normalize_ollama_host(os.getenv("OLLAMA_HOST") or "")
 
 
+def get_generation_base_url() -> str:
+    """Base URL of the Ollama host that response generation uses: the remote
+    host when EMBER_GENERATION_OLLAMA_HOST is set, otherwise the local one."""
+    host = get_ember_generation_ollama_host()
+    return normalize_ollama_host(host) if host else get_ollama_base_url()
+
+
 def normalize_ollama_host(host: str) -> str:
     """An Ollama host value as a base URL, resolved as the ollama package
     resolves OLLAMA_HOST (see get_ollama_base_url). Empty means the local

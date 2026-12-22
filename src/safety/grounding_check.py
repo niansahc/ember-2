@@ -24,6 +24,7 @@ import httpx
 from src.core.config import get_ollama_base_url
 from src.core.timestamps import utc_log_timestamp_source
 from src.llm import generation_telemetry as telemetry
+from src.llm.context_size import num_ctx_for
 
 logger = logging.getLogger("ember.grounding_check")
 
@@ -60,8 +61,10 @@ UNSUPPORTED CLAIMS: {unsupported_claims}
 Revise the response to remove or hedge these unsupported claims. Replace fabricated specifics with: "I don't have that in my memory." Do not add new claims. Keep everything else intact."""
 
 
-async def _post_chat(body: dict, *, timeout_s: float, step: str) -> dict:
-    """POST `body` to the local Ollama /api/chat and return the reply JSON.
+async def _post_chat(
+    model: str, prompt: str, *, timeout_s: float, step: str, options: dict | None = None,
+) -> dict:
+    """POST `prompt` to the local Ollama /api/chat and return the reply JSON.
 
     Local instance, deliberately: the grounding check is an auxiliary call and
     stays where embeddings and vision are, even when generation is pointed at
@@ -70,6 +73,12 @@ async def _post_chat(body: dict, *, timeout_s: float, step: str) -> dict:
     Exceptions propagate; each caller fails open.
     """
     host = get_ollama_base_url()
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "options": {**(options or {}), "num_ctx": num_ctx_for(model)},
+    }
     # The version lookup is a blocking GET; done here it stays off the loop.
     version = (await asyncio.to_thread(telemetry.ollama_version, host)
                if telemetry.enabled() else None)
@@ -116,13 +125,8 @@ async def run_grounding_check(
     )
     try:
         data = await _post_chat(
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "stream": False,
-                "options": {"temperature": 0, "num_predict": 50},
-            },
-            timeout_s=30.0, step="check",
+            model, prompt, timeout_s=30.0, step="check",
+            options={"temperature": 0, "num_predict": 50},
         )
         answer = data["message"]["content"].strip()
         upper = answer.upper()
@@ -150,14 +154,7 @@ async def run_revision_pass(
         unsupported_claims=unsupported_claims,
     )
     try:
-        data = await _post_chat(
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "stream": False,
-            },
-            timeout_s=60.0, step="revision",
-        )
+        data = await _post_chat(model, prompt, timeout_s=60.0, step="revision")
         revised = data["message"]["content"].strip()
         logger.warning("[GROUNDING] Revision pass completed")
         return revised

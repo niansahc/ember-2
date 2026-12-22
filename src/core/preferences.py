@@ -35,7 +35,7 @@ PREFERENCE_DEFAULTS: dict = {
     "conversational_style": "balanced",
     "web_search_autonomous": True,
     "first_run_tour_complete": False,
-    # context_length defaults to None — the LLM adapter resolves it from
+    # context_length defaults to None — num_ctx_for resolves it from
     # MODEL_CONTEXT_WINDOWS for the active model when no explicit override is
     # set (B-QUAL-001). The key is present (not absent) so the GET /v1/preferences
     # response contract — every known field always returned — is preserved.

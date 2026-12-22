@@ -26,10 +26,10 @@ def _bare_adapter(model: str = "qwen3:8b") -> LLMAdapter:
 
 
 def test_get_num_ctx_returns_model_aware_default_for_qwen3_8b() -> None:
-    """qwen3:8b at 40960 declared * 0.8 factor → 32768 prompt budget."""
+    """qwen3:8b at 40960 declared * 0.8 is 32768, capped at the local ceiling."""
     adapter = _bare_adapter("qwen3:8b")
     with patch("src.core.preferences.get", return_value=None):
-        assert adapter._get_num_ctx() == 32768
+        assert adapter._get_num_ctx() == 16384
 
 
 def test_get_num_ctx_per_call_model_override_resolves_against_call_arg() -> None:
@@ -44,8 +44,8 @@ def test_get_num_ctx_per_call_model_override_resolves_against_call_arg() -> None
 def test_get_num_ctx_explicit_user_preference_wins_over_model_default() -> None:
     """User-set context_length must be honored even if the model's window is larger."""
     adapter = _bare_adapter("qwen3:8b")
-    with patch("src.core.preferences.get", return_value=16384):
-        assert adapter._get_num_ctx() == 16384
+    with patch("src.core.preferences.get", return_value=24576):
+        assert adapter._get_num_ctx() == 24576
 
 
 def test_get_num_ctx_unknown_model_falls_back_to_8192_base() -> None:
@@ -67,7 +67,7 @@ def test_get_num_ctx_invalid_preference_falls_back_to_model_default() -> None:
     not to a hardcoded number."""
     adapter = _bare_adapter("qwen3:8b")
     with patch("src.core.preferences.get", return_value="garbage"):
-        assert adapter._get_num_ctx() == 32768
+        assert adapter._get_num_ctx() == 16384
 
 
 def test_get_num_ctx_clamps_user_preference_to_model_declared_ceiling() -> None:
@@ -97,7 +97,8 @@ def test_get_num_ctx_clamps_above_model_ceiling_for_unknown_model() -> None:
 # scored at one fifth the incumbent's context budget. Adding the entries alone
 # would have swung the bias the other way: a 262144-declared model resolves to
 # 209715 under the bare 0.8 factor, a ~200k KV cache. The default is therefore
-# capped, which lands every candidate on the incumbent's 32768.
+# capped, which lands every candidate on the incumbent's value: 16384 on the
+# local host, 32768 on a remote generation host (ADR-051).
 
 
 def test_get_num_ctx_sweep_candidates_match_incumbent() -> None:
@@ -122,7 +123,7 @@ def test_get_num_ctx_default_is_capped_for_long_context_models() -> None:
     """A 262144-declared model defaults to the ceiling, not 209715."""
     adapter = _bare_adapter("gemma4:26b-a4b-it-q4_K_M")
     with patch("src.core.preferences.get", return_value=None):
-        assert adapter._get_num_ctx() == 32768
+        assert adapter._get_num_ctx() == 16384
 
 
 def test_get_num_ctx_ceiling_does_not_clamp_explicit_preference() -> None:
@@ -136,8 +137,9 @@ def test_get_num_ctx_ceiling_does_not_clamp_explicit_preference() -> None:
         assert adapter._get_num_ctx() == 131072
 
 
-def test_get_num_ctx_ceiling_is_a_noop_for_the_shipped_model() -> None:
-    """qwen3:8b already resolved to 32768, so production is unchanged."""
+def test_get_num_ctx_remote_ceiling_is_a_noop_for_the_shipped_model(monkeypatch) -> None:
+    """On a remote generation host qwen3:8b still resolves to 32768."""
+    monkeypatch.setenv("EMBER_GENERATION_OLLAMA_HOST", "http://192.0.2.10:11434")
     adapter = _bare_adapter("qwen3:8b")
     with patch("src.core.preferences.get", return_value=None):
         assert adapter._get_num_ctx() == 32768

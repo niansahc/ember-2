@@ -37,6 +37,7 @@ from src.core.config import (
     get_intent_classifier_timeout_ms,
 )
 from src.llm.aux_client import AUX_STAGE3_LOAD_TIMEOUT_S, aux_chat
+from src.llm.context_size import num_ctx_for
 from src.retrieval.embed_memory import embed_text, embed_texts
 
 logger = logging.getLogger("ember.intent_classifier")
@@ -318,15 +319,17 @@ def _stage3_llm_call(query: str) -> str:
     """
     # think is a top-level chat argument. Inside options Ollama ignores
     # it, qwen3:8b thinks, and the call overruns the 1500ms budget.
+    model = get_ember_auxiliary_model()
     response = aux_chat(
         tag="INTENT_CLASSIFY", step="stage3",
         timeout_s=_stage3_client_timeout_s(),
-        model=get_ember_auxiliary_model(),
+        model=model,
         messages=[
             {"role": "system", "content": _STAGE3_SYSTEM_PROMPT},
             {"role": "user", "content": query[:500]},
         ],
         format="json",
+        options={"num_ctx": num_ctx_for(model)},
         think=False,
     )
     label = json.loads(response["message"]["content"]).get("label")

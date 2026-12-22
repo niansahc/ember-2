@@ -19,9 +19,9 @@ _MAX_LIVE_BUFFERS = 16
 _HEDGED_RECORD_IDS_MAX = 50
 
 # Approximate token counts for common Ollama models.
-# Used by LLMAdapter._get_num_ctx to size the Ollama context budget.
+# Used by num_ctx_for (src/llm/context_size.py) to size the Ollama context budget.
 #
-# Lookup is a strict exact-tag dict get in both readers, with no normalization,
+# Lookup is a strict exact-tag dict get, with no normalization,
 # so keys must be the exact installed tag. A quantized pull such as
 # "glm-4.7-flash:q4_K_M" does not match a "glm-4.7-flash" entry and would fall
 # back to the 8192 default - two of the sweep candidates below are installed

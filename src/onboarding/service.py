@@ -26,6 +26,7 @@ import logging
 import threading
 
 from src.llm.aux_client import AUX_FORMAT_TIMEOUT_S, aux_chat
+from src.llm.context_size import num_ctx_for
 
 from src.core.config import get_ember_model
 from src.core.jsonio import RecordExistsError
@@ -224,13 +225,15 @@ class OnboardingService:
         Falls back to the raw answer if the call fails or returns too little.
         """
         try:
+            model = get_ember_model()
             resp = aux_chat(
                 tag="ONBOARDING", step="format", timeout_s=AUX_FORMAT_TIMEOUT_S,
-                model=get_ember_model(),
+                model=model,
                 messages=[
                     {"role": "system", "content": _FORMAT_SYSTEM},
                     {"role": "user", "content": f"Category: {category}\nAnswer: {answer}"},
                 ],
+                options={"num_ctx": num_ctx_for(model)},
             )
             formatted = resp["message"]["content"].strip()
             return formatted if len(formatted) >= 10 else answer

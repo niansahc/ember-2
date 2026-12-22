@@ -25,6 +25,7 @@ from pathlib import Path
 
 import ollama
 from src.llm.aux_client import AUX_LODESTONE_TIMEOUT_S, aux_chat
+from src.llm.context_size import num_ctx_for
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -1069,9 +1070,10 @@ def _extract_lodestone_value(raw_answer: str, question_context: str | None = Non
         if question_context:
             user_msg = f"Question: {question_context}\nAnswer: {raw_answer}"
 
+        model = get_ember_model()
         result = aux_chat(
             tag="LODESTONE", step="inference", timeout_s=AUX_LODESTONE_TIMEOUT_S,
-            model=get_ember_model(),
+            model=model,
             messages=[
                 {"role": "system", "content": (
                     "You extract values from answers. "
@@ -1081,7 +1083,7 @@ def _extract_lodestone_value(raw_answer: str, question_context: str | None = Non
                 )},
                 {"role": "user", "content": user_msg},
             ],
-            options={"temperature": 0, "num_predict": 100},
+            options={"temperature": 0, "num_predict": 100, "num_ctx": num_ctx_for(model)},
             think=False,
         )
         inferred = result["message"]["content"].strip()

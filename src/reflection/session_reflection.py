@@ -23,6 +23,7 @@ from src.core.config import get_ember_auxiliary_model
 from src.core.jsonio import RecordExistsError
 from src.memory.resolve_memory import find_conversation_ids_for_session
 from src.llm import generation_telemetry as telemetry
+from src.llm.context_size import num_ctx_for
 from src.memory.write_memory import write_memory
 
 logger = logging.getLogger("ember.session_reflection")
@@ -107,7 +108,7 @@ def generate_session_reflection(
                     {"role": "system", "content": prompt},
                     {"role": "user", "content": "Generate the session reflection now."},
                 ],
-                options={"temperature": 0.3},
+                options={"temperature": 0.3, "num_ctx": num_ctx_for(model)},
             )
             reflection_text = response["message"]["content"]
     except Exception as exc:

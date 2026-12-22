@@ -9,7 +9,7 @@ Two line kinds, labels and numbers only, never prompt or reply text:
 
     [GEN_CALL] tag=GEN step=answer outcome=ok provider=ollama ollama=0.40.18
         host=http://127.0.0.1:11434 endpoint=/api/chat stream=false
-        model=qwen3:8b num_ctx=32768 num_predict=2048 think=False
+        model=qwen3:8b num_ctx=16384 num_predict=2048 think=False
         done_reason=stop prompt_eval=561 eval=1081 load_ms=3400
         total_ms=5600 ms=5612 stream_clean=true
     [POSTGEN_LEN] step=coaching_filter before=154 after=85 ends_terminated=false

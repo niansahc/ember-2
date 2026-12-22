@@ -17,8 +17,7 @@ from src.core.config import (
     get_ember_generation_ollama_host,
     get_ember_model,
     get_ember_vision_model,
-    get_ollama_base_url,
-    normalize_ollama_host,
+    get_generation_base_url,
     spawn_vault_bound_thread,
 )
 from src.llm import generation_telemetry as telemetry
@@ -128,12 +127,6 @@ def _generation_client():
     if not host:
         return ollama
     return _client_for_host(host)
-
-
-def _generation_host_url() -> str:
-    """Base URL of the host _generation_client() reaches, for telemetry."""
-    host = get_ember_generation_ollama_host()
-    return normalize_ollama_host(host) if host else get_ollama_base_url()
 
 
 def _text_chunks(stream, call: telemetry.OllamaCall):
@@ -936,7 +929,7 @@ class LLMAdapter:
         src/llm/context_size.py). `model` is the per-call override; it falls
         back to self.model.
         """
-        return num_ctx_for(model or self.model, _generation_host_url())
+        return num_ctx_for(model or self.model, get_generation_base_url())
 
     def _chat_ollama(
         self, system_prompt: str, user_message: str,
@@ -983,7 +976,7 @@ class LLMAdapter:
         if think is not None:
             logger.info("[GEN] think=%s passed to ollama answer turn", think)
             chat_kwargs["think"] = think
-        host = _generation_host_url()
+        host = get_generation_base_url()
         with telemetry.OllamaCall(tag="GEN", step="answer", host=host,
                                   request=chat_kwargs) as call:
             call.response = response = _generation_client().chat(**chat_kwargs)
@@ -1037,7 +1030,7 @@ class LLMAdapter:
             logger.info("[GEN] think=%s passed to ollama answer turn", think)
             chat_kwargs["think"] = think
         yielded = False
-        host = _generation_host_url()
+        host = get_generation_base_url()
         with telemetry.OllamaCall(tag="GEN", step="answer", host=host,
                                   request=chat_kwargs) as call:
             for content in _text_chunks(_generation_client().chat(**chat_kwargs), call):

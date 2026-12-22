@@ -16,11 +16,7 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 
-from src.core.config import (
-    get_ember_generation_ollama_host,
-    get_ollama_base_url,
-    normalize_ollama_host,
-)
+from src.core.config import get_generation_base_url, get_ollama_base_url
 
 # Ceilings on the computed default, not on an explicit `context_length`
 # preference. Long-context models declare windows up to 262144, and 80% of
@@ -64,14 +60,13 @@ def num_ctx_for(model: str, host: str | None = None) -> int:
     from src.core.preferences import get as get_pref
 
     local = get_ollama_base_url()
-    generation = normalize_ollama_host(get_ember_generation_ollama_host() or local)
     host = host or local
 
     declared = MODEL_CONTEXT_WINDOWS.get(model, _UNLISTED_MODEL_WINDOW)
     ceiling = LOCAL_NUM_CTX_CEILING if _same_host(host, local) else REMOTE_NUM_CTX_CEILING
     value = min(int(declared * 0.8), ceiling)
 
-    if _same_host(host, generation):
+    if _same_host(host, get_generation_base_url()):
         try:
             value = int(get_pref("context_length", None))
         except (TypeError, ValueError):

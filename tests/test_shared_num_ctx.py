@@ -14,19 +14,22 @@ from __future__ import annotations
 import ast
 import asyncio
 from pathlib import Path
-from unittest.mock import patch
 
 import httpx
 import pytest
 
 import src.core.preferences as preferences
 import src.llm.adapter as adapter_module
-import src.llm.intent_classifier as intent_classifier
 import src.reflection.lodestone_synthesis as lodestone_synthesis
 import src.safety.deviation_detector as deviation_detector
-from src.llm.adapter import LLMAdapter
 from src.llm.vision_service import VisionService
 from src.safety.grounding_check import run_grounding_check, run_revision_pass
+from tests.test_adapter_context_window import _bare_adapter
+from tests.test_aux_call_timeouts import (
+    _run_lodestone_inference,
+    _run_onboarding_format,
+    _run_stage3 as _call_stage3,
+)
 from tests.test_auxiliary_think import (
     _run_coaching_rewrite,
     _run_identity_check,
@@ -46,23 +49,17 @@ _REPLY = {
 }
 
 
-def _chat_adapter(model: str = _MODEL) -> LLMAdapter:
-    adapter = LLMAdapter.__new__(LLMAdapter)
-    adapter.model = model
-    return adapter
-
-
 def _run_answer():
-    _chat_adapter()._chat_ollama("system", "user")
+    _bare_adapter(_MODEL)._chat_ollama("system", "user")
 
 
 def _run_answer_stream():
-    list(_chat_adapter()._chat_ollama_stream("system", "user"))
+    list(_bare_adapter(_MODEL)._chat_ollama_stream("system", "user"))
 
 
 def _run_stage3():
     with pytest.raises(ValueError):  # the canned reply is not a JSON label
-        intent_classifier._stage3_llm_call("synthetic query")
+        _call_stage3()
 
 
 def _run_grounding_check():
@@ -71,18 +68,6 @@ def _run_grounding_check():
 
 def _run_revision():
     asyncio.run(run_revision_pass("Synthetic reply.", "Synthetic claim."))
-
-
-def _run_lodestone_inference():
-    from src.api.main import _extract_lodestone_value
-
-    _extract_lodestone_value("Synthetic answer.")
-
-
-def _run_onboarding_format():
-    from src.onboarding.service import OnboardingService
-
-    OnboardingService.__new__(OnboardingService)._format_answer("Synthetic answer.", "work")
 
 
 def _run_lodestone_synthesis():
@@ -200,58 +185,37 @@ def test_a_generation_host_that_is_the_local_one_counts_as_local(sent, monkeypat
 # ---------------------------------------------------------------------------
 
 
-def _is_chat_request(node) -> bool:
-    """A call or dict that carries an Ollama chat request: any call or dict
-    display with both `model` and `messages`."""
+def _fields(node) -> dict[str, ast.AST]:
+    """Keyword arguments of a call, or constant keys of a dict display."""
     if isinstance(node, ast.Call):
-        names = {k.arg for k in node.keywords}
-    elif isinstance(node, ast.Dict):
-        names = {k.value for k in node.keys if isinstance(k, ast.Constant)}
-    else:
-        return False
-    return {"model", "messages"} <= names
-
-
-def _options_of(node):
-    if isinstance(node, ast.Call):
-        return next((k.value for k in node.keywords if k.arg == "options"), None)
-    return next((v for k, v in zip(node.keys, node.values)
-                 if isinstance(k, ast.Constant) and k.value == "options"), None)
-
-
-def _requests_without_num_ctx(source: str) -> list[int]:
-    """Lines of chat requests whose options dict display has no num_ctx."""
-    lines = []
-    for node in ast.walk(ast.parse(source)):
-        if not _is_chat_request(node):
-            continue
-        options = _options_of(node)
-        keys = options.keys if isinstance(options, ast.Dict) else []
-        if not any(isinstance(k, ast.Constant) and k.value == "num_ctx" for k in keys):
-            lines.append(node.lineno)
-    return lines
+        return {k.arg: k.value for k in node.keywords if k.arg}
+    if isinstance(node, ast.Dict):
+        return {k.value: v for k, v in zip(node.keys, node.values)
+                if isinstance(k, ast.Constant)}
+    return {}
 
 
 # The cloud provider bodies: model and messages, but not Ollama requests.
 _CLOUD_FUNCTIONS = {"_chat_anthropic", "_chat_anthropic_stream", "_chat_openai", "_chat_openai_stream"}
 
 
-def _without_cloud(source: str) -> str:
+def _requests_without_num_ctx(source: str) -> list[int]:
+    """Lines of chat requests (a call or dict display with both `model` and
+    `messages`) whose options dict display has no num_ctx."""
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name in _CLOUD_FUNCTIONS:
-            node.body = [ast.Pass()]
-    return ast.unparse(tree)
+            node.body = []
+    return [node.lineno for node in ast.walk(tree)
+            if {"model", "messages"} <= (fields := _fields(node)).keys()
+            and "num_ctx" not in _fields(fields.get("options"))]
 
 
 def test_every_chat_request_in_src_sends_num_ctx():
-    found = {}
-    for file in sorted(_SRC.rglob("*.py")):
-        source = file.read_text(encoding="utf-8-sig")
-        lines = _requests_without_num_ctx(_without_cloud(source))
-        if lines:
-            found[file.relative_to(_SRC).as_posix()] = len(lines)
-    assert found == {}
+    found = [f"{file.relative_to(_SRC).as_posix()}:{line}"
+             for file in sorted(_SRC.rglob("*.py"))
+             for line in _requests_without_num_ctx(file.read_text(encoding="utf-8-sig"))]
+    assert found == []
 
 
 @pytest.mark.parametrize("call, flagged", [
@@ -259,6 +223,7 @@ def test_every_chat_request_in_src_sends_num_ctx():
     pytest.param("aux_chat(model=m, messages=[], options={'temperature': 0})", True, id="control-aux-call"),
     pytest.param("post({'model': m, 'messages': []})", True, id="control-raw-body"),
     pytest.param("ollama.chat(model=m, messages=[], options={'num_ctx': n})", False, id="with-num-ctx"),
+    pytest.param("def _chat_openai(): post({'model': m, 'messages': []})", False, id="cloud-body"),
     pytest.param("ollama.embed(model=m, input=t)", False, id="embedding"),
 ])
 def test_scanner(call, flagged):

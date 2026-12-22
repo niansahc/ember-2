@@ -52,7 +52,7 @@ def _run(rewrite, reply):
 @pytest.mark.parametrize("rewrite, step", _REWRITES)
 def test_rewrite_cut_at_the_cap_is_never_returned(rewrite, step):
     result, _ = _run(rewrite, _reply("The release moved to Thursday because the", "length"))
-    assert result == _ORIGINAL
+    assert result == (_ORIGINAL, "rejected")
 
 
 @pytest.mark.parametrize("rewrite, step", _REWRITES)
@@ -76,7 +76,7 @@ def test_rejected_rewrite_logs_the_reason_not_the_text(rewrite, step, content, d
                                                        reason, caplog):
     with caplog.at_level("INFO", logger="ember.postgen_edit"):
         result, _ = _run(rewrite, _reply(content, done_reason))
-    assert result == _ORIGINAL
+    assert result == (_ORIGINAL, "rejected")
     assert [m for m in caplog.messages if m.startswith("[POSTGEN_EDIT]")] == [
         f"[POSTGEN_EDIT] reject step={step} reason={reason} "
         f"before={len(_ORIGINAL)} after={len(content.strip())}"
@@ -89,4 +89,4 @@ def test_rejected_rewrite_logs_the_reason_not_the_text(rewrite, step, content, d
 def test_complete_rewrite_is_returned(rewrite, step):
     """Control: the same rewrite, finished normally, replaces the reply."""
     result, _ = _run(rewrite, _reply("The release moved to Thursday.", "stop"))
-    assert result == "The release moved to Thursday."
+    assert result == ("The release moved to Thursday.", "accepted")

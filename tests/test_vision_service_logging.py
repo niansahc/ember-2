@@ -91,13 +91,13 @@ def test_entry_and_success_events_written_on_success(vision_log_dir, monkeypatch
 
     success = next(e for e in events if e["event"] == "vision_success")
     assert success["description_chars"] == len("A clear photograph of a sunset over the ocean.")
-    # First-80-chars preview as specified
-    assert success["description_preview"] == "A clear photograph of a sunset over the ocean."[:80]
+    # The description is model output about the user's image: length only.
+    assert "description_preview" not in success
 
 
 def test_failure_event_written_when_ollama_raises(vision_log_dir, monkeypatch):
     """When ollama.chat raises, a vision_failure event is logged with the
-    exception type and message — and analyze() returns "" (no propagation)."""
+    exception type (not its message) and analyze() returns "" (no propagation)."""
     def _boom(**kwargs):
         raise RuntimeError("model unavailable")
 
@@ -111,7 +111,7 @@ def test_failure_event_written_when_ollama_raises(vision_log_dir, monkeypatch):
     failure = next((e for e in events if e["event"] == "vision_failure"), None)
     assert failure is not None
     assert failure["exception_type"] == "RuntimeError"
-    assert failure["exception_message"] == "model unavailable"
+    assert "exception_message" not in failure
 
 
 def test_empty_input_event_written_when_no_images(vision_log_dir):

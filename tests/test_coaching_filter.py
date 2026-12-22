@@ -498,7 +498,7 @@ def test_v018_long_therapeutic_opener_does_not_short_circuit() -> None:
         "to you for a while."
     )
 
-    with patch("src.llm.coaching_filter._rewrite", return_value=long_text) as mock_rewrite, \
+    with patch("src.llm.coaching_filter._rewrite", return_value=(long_text, "accepted")) as mock_rewrite, \
          patch("src.llm.coaching_filter._check_semantic_identity_collapse", return_value=False), \
          patch("src.llm.coaching_filter._log_intervention"):
         filter_coaching_frame(
@@ -517,7 +517,7 @@ def test_v018_short_response_with_non_opener_match_does_not_short_circuit() -> N
     # Short coaching closing, not a therapeutic opener.
     text = "You've got this!"
 
-    with patch("src.llm.coaching_filter._rewrite", return_value=text) as mock_rewrite, \
+    with patch("src.llm.coaching_filter._rewrite", return_value=(text, "accepted")) as mock_rewrite, \
          patch("src.llm.coaching_filter._check_semantic_identity_collapse", return_value=False), \
          patch("src.llm.coaching_filter._log_intervention"):
         result = filter_coaching_frame(

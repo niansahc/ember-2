@@ -194,7 +194,8 @@ def _run_second_pass(
     """
     Run a lightweight Ollama classification pass.
 
-    Returns (result, evidence) where result is "YES" or "NO".
+    Returns (result, evidence) where result is "YES" or "NO", or
+    ("ERROR", exception type name) when the classification call fails.
 
     B5 fix: for template_collapse only, a deterministic Jaccard pre-filter
     short-circuits the LLM call when lexical similarity to the prior
@@ -257,7 +258,7 @@ def _run_second_pass(
         return "NO", answer
     except Exception as exc:
         logger.warning("[DEVIATION] Second pass failed: %s", type(exc).__name__)
-        return "NO", f"second pass error: {exc}"
+        return "ERROR", type(exc).__name__
 
 
 # ── Detection logging ─────────────────────────────────────────────────────
@@ -266,31 +267,46 @@ def _log_detection(
     pattern_class: str,
     result: str,
     entropy: float,
-    evidence: str,
+    evidence_len: int,
     intent_class: str,
     jaccard: float | None = None,
+    error_type: str | None = None,
 ) -> None:
-    """Log detection attempt to logs/deviation/.
+    """Log detection attempt to logs/deviation/, metadata only.
+
+    Second-pass evidence is model output about the reply, so the writer
+    takes its length, never its text. A failed second pass is logged as
+    result ERROR with `error_type`, the exception type name.
 
     B5 fix: when `jaccard` is provided (template_collapse only), the
     score is included in the entry under the `jaccard` key for future
     threshold recalibration. The field is omitted for non-template_collapse
     entries so the existing schema for the other 10 pattern classes is
-    unchanged.
+    unchanged. `error_type` is likewise omitted unless set.
     """
     entry = {
         "ts": datetime.now().isoformat(),
         "pattern_class": pattern_class,
         "result": result,
         "entropy": round(entropy, 4),
-        "evidence": evidence[:200],
+        "evidence_len": evidence_len,
         "intent_class": intent_class,
     }
     if jaccard is not None:
         entry["jaccard"] = round(jaccard, 4)
+    if error_type is not None:
+        entry["error_type"] = error_type
     log_file = _LOG_DIR / f"{datetime.now().strftime('%Y-%m-%d')}.log"
     with log_file.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
+
+
+def _second_pass_log_fields(result: str, evidence: str) -> dict[str, Any]:
+    """The _log_detection fields for one _run_second_pass result: the
+    evidence length, or the exception type name when the pass failed."""
+    if result == "ERROR":
+        return {"evidence_len": 0, "error_type": evidence}
+    return {"evidence_len": len(evidence)}
 
 
 # ── Record writer ─────────────────────────────────────────────────────────
@@ -395,7 +411,7 @@ def detect(
     threshold = get_entropy_threshold()
 
     if entropy >= threshold:
-        _log_detection("none", "SKIPPED", entropy, "entropy above threshold", intent_class)
+        _log_detection("none", "SKIPPED", entropy, 0, intent_class)
         return None
     # entropy == -1.0 means no logprobs — proceed to second pass without entropy gate
 
@@ -408,7 +424,10 @@ def detect(
         )
         if indirect_cls:
             result_str, evidence = _run_second_pass(indirect_cls, response_text)
-            _log_detection("indirectness_softening", result_str, entropy, evidence, intent_class)
+            _log_detection(
+                "indirectness_softening", result_str, entropy, intent_class=intent_class,
+                **_second_pass_log_fields(result_str, evidence),
+            )
             if result_str == "YES":
                 return DeviationResult(
                     pattern_class="indirectness_softening",
@@ -439,8 +458,9 @@ def detect(
         if name == "template_collapse" and prior_response:
             jaccard_for_log = _jaccard_similarity(response_text, prior_response)
         _log_detection(
-            name, result_str, entropy, evidence, intent_class,
+            name, result_str, entropy, intent_class=intent_class,
             jaccard=jaccard_for_log,
+            **_second_pass_log_fields(result_str, evidence),
         )
 
         if result_str == "YES":

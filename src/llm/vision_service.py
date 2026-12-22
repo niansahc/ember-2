@@ -68,20 +68,30 @@ VISION_UNAVAILABLE_RESPONSE: str = (
 _LOG_DIR = Path(__file__).resolve().parents[2] / "logs" / "vision"
 
 
+# The only fields a vision log line may carry. The description is model
+# output about the user's image and an exception message can embed it, so
+# anything outside this set is dropped rather than written.
+_VISION_LOG_FIELDS = frozenset({
+    "session_id", "model", "image_count", "num_predict",
+    "description_chars", "exception_type",
+})
+
+
 def _log_vision(event: str, **fields: Any) -> None:
     """Append a JSON line to logs/vision/YYYY-MM-DD.log. Never raises —
     vision must continue to function even if the log volume is full or
-    the directory is read-only."""
+    the directory is read-only. Fields outside _VISION_LOG_FIELDS are
+    dropped."""
     try:
         _LOG_DIR.mkdir(parents=True, exist_ok=True)
         record = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "event": event,
-            **fields,
+            **{k: v for k, v in fields.items() if k in _VISION_LOG_FIELDS},
         }
         log_file = _LOG_DIR / f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.log"
         with log_file.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(json.dumps(record) + "\n")
     except Exception as exc:
         logger.warning("[VISION_LOG] Write failed (non-fatal): %s", type(exc).__name__)
 
@@ -148,23 +158,12 @@ class VisionService:
                     len(description),
                     len(image_data),
                 )
-                _log_vision(
-                    "vision_success",
-                    description_chars=len(description),
-                    description_preview=description[:80],
-                )
-            else:
-                _log_vision(
-                    "vision_success",
-                    description_chars=0,
-                    description_preview="",
-                )
+            _log_vision("vision_success", description_chars=len(description))
             return description.strip()
         except Exception as exc:
             logger.warning("[VISION] Preprocessor failed (non-fatal): %s", type(exc).__name__)
             _log_vision(
                 "vision_failure",
                 exception_type=type(exc).__name__,
-                exception_message=str(exc),
             )
             return ""

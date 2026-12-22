@@ -43,7 +43,7 @@ def clear_index_cache(index_path: str | None = None) -> None:
         key = str(index_path)
         if key in _index_cache:
             del _index_cache[key]
-            logger.info("[VECTOR_INDEX] Cache cleared for: %s", key)
+            logger.info("[VECTOR_INDEX] Cache cleared for: %s", Path(key).name)
     else:
         _index_cache.clear()
         logger.info("[VECTOR_INDEX] Full cache cleared")

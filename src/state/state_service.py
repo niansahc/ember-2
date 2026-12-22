@@ -213,8 +213,7 @@ class StateService:
             raise VaultWriteBlocked(reason)
 
         state_dir = self._get_state_dir()
-        filename = self._filename_for(record)
-        file_path = state_dir / filename
+        file_path = state_dir / self._filename_for(record)
 
         data = self._record_to_dict(record)
 

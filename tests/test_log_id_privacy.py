@@ -20,6 +20,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import APIRouter, FastAPI
+from fastapi.routing import iter_route_contexts
 from starlette.routing import Mount
 from starlette.staticfiles import StaticFiles
 
@@ -35,13 +37,10 @@ import src.state.state_service as state_service_mod
 import src.state.timer_service as timer_service
 import src.tasks.task_handler as task_handler
 from src.context.conversation_buffer import ConversationBufferStore
-from src.context.models import ContextPacket
 from src.core.config import vault_binding
 from src.core.jsonio import RecordExistsError
 from src.memory.storage import MemoryStorage
-from src.retrieval.vector_index import VectorIndex
-from src.safety.models import SafetyReviewResult, SafetyTriggerResult
-from src.safety.review_logger import SafetyReviewLogger
+from src.retrieval.vector_index import VectorIndex, clear_index_cache
 from src.state.state_extractor import StateExtractor
 from src.state.state_service import StateService
 from src.tasks.task_service import TaskService
@@ -118,10 +117,22 @@ def test_static_file_request_logs_the_mount(
     assert [e["path"] for e in audit_entries()] == ["/assets"]
 
 
+def test_a_newly_included_router_logs_its_prefixed_pattern(
+    loopback_keyed_client, audit_entries, monkeypatch,
+):
+    router = APIRouter()
+    router.add_api_route("/{item_id}", lambda item_id: {}, methods=["GET"])
+    app = FastAPI()
+    app.include_router(router, prefix="/v1/synthetic")
+    monkeypatch.setattr(main.app.router, "routes", [*app.routes, *main.app.router.routes])
+    assert loopback_keyed_client.get(f"/v1/synthetic/{_ID}").status_code == 401
+    assert [e["path"] for e in audit_entries()] == ["/v1/synthetic/{item_id}"]
+
+
 def test_every_route_with_a_parameter_logs_its_pattern(loopback_keyed_client, audit_entries):
     """Requests carry no key, so each stops at the key gate and no handler runs."""
-    routes = [(method, route.path) for route in main.app.routes
-              for method in sorted(getattr(route, "methods", None) or ())
+    routes = [(method, route.path) for route in iter_route_contexts(main.app.routes)
+              for method in sorted(route.methods or ())
               if "{" in route.path and route.path != "/{path:path}"]
     for method, pattern in routes:
         path = re.sub(r"\{[^}]+\}", _ID, pattern)
@@ -131,22 +142,8 @@ def test_every_route_with_a_parameter_logs_its_pattern(loopback_keyed_client, au
 
 
 # ---------------------------------------------------------------------------
-# logs/safety_reviews/ and logs/vision/
+# logs/vision/ (logs/safety_reviews/ is covered in test_review_logger.py)
 # ---------------------------------------------------------------------------
-
-
-def test_safety_review_entry_has_no_session_id_and_no_hashes(tmp_path):
-    path = SafetyReviewLogger(log_dir=tmp_path).log(
-        ContextPacket(user_message="yes", memory_items=[], reflection_items=[]), "draft",
-        SafetyTriggerResult(triggered=True, triggered_by=["dual_use"], notes=[]),
-        SafetyReviewResult(triggered=True, outcome="allow", rules=[], critique=None,
-                           reviewed_text=None, refusal_message=None),
-    )
-    content = path.read_text(encoding="utf-8")
-    entry = json.loads(content)
-    assert "session_id" not in entry
-    assert not re.search(r"sha256|[0-9a-f]{64}", content)
-    assert entry["user_message_length"] == 3  # control: the entry was written
 
 
 def test_vision_log_drops_a_session_id(tmp_path, monkeypatch):
@@ -287,8 +284,7 @@ def _state_collision(vault, monkeypatch):
 
 
 def _state_found(vault, monkeypatch):
-    monkeypatch.setattr("src.state.state_service._state_timestamps",
-                        SimpleNamespace(next=lambda: _ID))
+    monkeypatch.setattr(state_service_mod, "_state_timestamps", PinnedSource(_ID))
     records = StateExtractor.__new__(StateExtractor)._parse_response(json.dumps({"extractions": [
         {"type": "open_loop", "text": "finish the synthetic report draft", "confidence": "high"}]}))
     assert [r.timestamp for r in records] == [_ID]
@@ -316,6 +312,15 @@ def _task_collision(vault, monkeypatch):
         TaskService(vault_path=vault).write(record)
 
 
+def _task_cancelled(vault, monkeypatch):
+    service = TaskService(vault_path=vault)
+    monkeypatch.setattr(main, "task_service", service)
+    record = TaskService.make_record(title="Synthetic", status="active", source="test", text="x")
+    service.write(record)
+    monkeypatch.setattr("src.tasks.task_service.next_timestamp", lambda: _ID)
+    assert main.delete_task_endpoint(record.id)["status"] == "cancelled"
+
+
 def _storage_collision(vault, monkeypatch):
     path = _corrupt(vault / "memory" / "journal")
     with pytest.raises(RecordExistsError):
@@ -338,6 +343,12 @@ def _index(vault, content="[]"):
     path = vault / "state_index.json"
     path.write_text(content, encoding="utf-8")
     return path
+
+
+def _index_cache_cleared(vault, monkeypatch):
+    path = _index(vault)
+    monkeypatch.setattr("src.retrieval.vector_index._index_cache", {str(path): []})
+    clear_index_cache(str(path))
 
 
 def _index_missing(vault, monkeypatch):
@@ -389,10 +400,12 @@ APP_LOG_SITES = {
     "timer_stopped": (_timer_stopped, "[TIMER] Stopped"),
     "task_offer": (_task_offer, "[TASK_HANDLER] Stored pending offer"),
     "task_collision": (_task_collision, "[TASK_SERVICE] Filename collision"),
+    "task_cancelled": (_task_cancelled, "[TASK] Cancel record written"),
     "storage_collision": (_storage_collision, "[VAULT] Filename collision, record not written: journal"),
     "json_read": (_json_read, "[JSONIO] read failed: journal (JSONDecodeError)"),
     "json_read_elsewhere": (_json_read_elsewhere, "[JSONIO] read failed: other (JSONDecodeError)"),
     "json_write": (_json_write, "[JSONIO] write failed: journal (OSError)"),
+    "index_cache_cleared": (_index_cache_cleared, "[VECTOR_INDEX] Cache cleared for: state_index.json"),
     "index_missing": (_index_missing, "[VECTOR_INDEX] Missing index"),
     "index_oversized": (_index_oversized, "[VECTOR_INDEX] Skipping oversized index"),
     "index_not_a_list": (_index_not_a_list, "[VECTOR_INDEX] Invalid index format"),
@@ -423,12 +436,7 @@ def swap(tmp_path, monkeypatch, keyless_client):
     root.mkdir()
     monkeypatch.setenv("EMBER_DEV_MODE", "true")
     monkeypatch.setenv("VAULT_PATH_TEST", str(root))
-    prior = config.get_vault_override()
-    yield lambda: keyless_client.post("/v1/developer/vault/swap", json={"vault_label": "test"})
-    config.allow_vault_writes()
-    config.clear_vault_path_override()
-    if prior[0] is not None:
-        config.set_vault_path_override(*prior)
+    return lambda: keyless_client.post("/v1/developer/vault/swap", json={"vault_label": "test"})
 
 
 def _accessor_raises():
@@ -476,18 +484,33 @@ def test_verified_swap_logs_the_label_not_the_path(swap, caplog):
 # ---------------------------------------------------------------------------
 
 _LEVELS = {"debug", "info", "warning", "error", "exception", "critical"}
+# A record's timestamp is its ID, and names its file. "f" and "p" are the names
+# this repo gives a file in a loop.
 _ID_OR_PATH = re.compile(
-    r"^(id|(.*_)?(session|record|project|task|timer|pending)(_id)|evicted_session|(.*_)?path)$")
+    r"^(id|(.*_)?(session|record|project|task|timer|pending|doc|chunk)_id|"
+    r"(.*_)?(path|timestamp|filename)|f|p)$")
+# Holds a record's file in this repo, so its .name is an ID too.
+_RECORD_FILES = {"f", "p", "file_path"}
 # Debug-gated (EMBER_DEBUG): the review log's own file name, a write time.
-_ALLOWED = {("llm/adapter.py", "log_path")}
+_ALLOWED = {
+    ("llm/adapter.py", "log_path"),
+    # Debug-gated too: the loop variable is a message part, not a file.
+    ("api/openai_adapter.py", "p"),
+}
 
 
 def _logged_names(node):
-    """Identifiers whose value a logged expression prints. A file's .name, a
-    length, a type and a comparison print something else."""
-    if isinstance(node, ast.Compare) or (isinstance(node, ast.Attribute) and node.attr == "name"):
+    """Identifiers whose value a logged expression prints. A length, a type, a
+    label, a comparison and the .name of a file that is no record print
+    something else."""
+    if isinstance(node, ast.Compare):
         return
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("len", "type"):
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in ("len", "type", "_log_label")):
+        return
+    if isinstance(node, ast.Attribute) and node.attr == "name":
+        if isinstance(node.value, ast.Name) and node.value.id in _RECORD_FILES:
+            yield node.value.id
         return
     if isinstance(node, ast.Name):
         yield node.id
@@ -504,7 +527,8 @@ def _ids_and_paths_logged(source: str) -> list[tuple[int, str]]:
     return [(call.lineno, name) for call in ast.walk(ast.parse(source))
             if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
             and call.func.attr in _LEVELS
-            for arg in call.args for name in _logged_names(arg) if _ID_OR_PATH.match(name)]
+            for arg in (*call.args, *(k.value for k in call.keywords))
+            for name in _logged_names(arg) if _ID_OR_PATH.match(name)]
 
 
 def test_no_logger_call_in_src_is_passed_an_id_or_a_path():
@@ -522,7 +546,11 @@ def test_no_logger_call_in_src_is_passed_an_id_or_a_path():
     pytest.param("logger.info('x %s', record.id)", True, id="control-attribute"),
     pytest.param("logger.info('x %s', meta['timer_id'])", True, id="control-key"),
     pytest.param("logger.info(f'x {file_path}')", True, id="control-f-string"),
-    pytest.param("logger.info('x %s', index_path.name)", False, id="file-name"),
+    pytest.param("logger.info('x %s', record.timestamp)", True, id="control-timestamp"),
+    pytest.param("logger.info('x %s', file_path.name)", True, id="control-record-file-name"),
+    pytest.param("logger.info('x', extra={'s': session_id})", True, id="control-keyword"),
+    pytest.param("logger.info('x %s', index_path.name)", False, id="index-file-name"),
+    pytest.param("logger.info('x %s', _log_label(p))", False, id="label"),
     pytest.param("logger.info('x %s', project_id is not None)", False, id="comparison"),
     pytest.param("logger.info('x %d', len(session_id))", False, id="length"),
 ])

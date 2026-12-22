@@ -15,6 +15,7 @@ regression test is meaningful.
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -139,9 +140,10 @@ class TestCritiquePayload:
 class TestNoIdentifiers:
     def test_entry_has_no_session_id_and_no_hashes(self, logger):
         path = logger.log(_packet(), DRAFT_RESPONSE, _trigger(), _review(None))
-        data = json.loads(path.read_text(encoding="utf-8"))
+        content = path.read_text(encoding="utf-8")
+        data = json.loads(content)
         assert "session_id" not in data
-        assert not [key for key in data if "sha256" in key]
+        assert not re.search(r"sha256|[0-9a-f]{64}", content)
         assert "user_message_length" in data  # control: the entry was written
 
 

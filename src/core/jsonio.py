@@ -10,8 +10,8 @@ Canonical and derived vault JSON reads/writes route through these so that:
     a half-written file.
 
 Read policy (safe_read_json):
-  - On JSONDecodeError/OSError the failure is always logged (path + exception
-    type only, never file content -- vault privacy rule).
+  - On JSONDecodeError/OSError the failure is always logged (record type +
+    exception type, never the path or file content -- vault privacy rule).
   - If `default` is omitted, JsonIoError is raised so the caller surfaces the
     failure (e.g. a corrupt import must not look like a successful empty import).
   - If `default` is supplied, it is returned (e.g. preferences/config fall back;

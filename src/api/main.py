@@ -28,6 +28,7 @@ from src.llm.aux_client import AUX_LODESTONE_TIMEOUT_S, aux_chat
 from src.llm.context_size import num_ctx_for
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.routing import iter_route_contexts
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from slowapi import _rate_limit_exceeded_handler
@@ -251,19 +252,18 @@ def _route_pattern(request: Request) -> str:
     path can carry session and record IDs.
 
     Matched here, not read from request.scope["route"]: a request a middleware
-    rejects never reaches the router. The included routers are listed because
-    app.routes holds them as one entry with no path.
+    rejects never reaches the router. iter_route_contexts expands included
+    routers, which app.routes holds as one entry with no path.
     """
     partial = None
-    for route in (*openai_adapter_router.routes, *ingest_router.routes, *request.app.routes):
-        pattern = getattr(route, "path", None)
-        if pattern is None:
+    for route in iter_route_contexts(request.app.routes):
+        if not route.path:
             continue
         match, _ = route.matches(request.scope)
         if match is Match.FULL:
-            return pattern
+            return route.path
         if match is Match.PARTIAL and partial is None:
-            partial = pattern
+            partial = route.path
     return partial or "(unmatched)"
 
 
@@ -919,10 +919,7 @@ def delete_task_endpoint(task_id: str):
         metadata={**existing.metadata, "previous_status": existing.status},
     )
     task_service.write(cancelled)
-    # Timestamp only: the filename carries a slug of the task title.
-    logging.getLogger("ember.tasks").info(
-        "[TASK] Cancel record written, timestamp from next_timestamp(): %s", new_timestamp,
-    )
+    logging.getLogger("ember.tasks").info("[TASK] Cancel record written")
     return {"status": "cancelled", "id": task_id}
 
 

@@ -7,7 +7,7 @@ title, label, or message snippet writes vault-adjacent text to disk.
 
 Each test drives a call site that used to log user text with a sentinel and
 asserts the sentinel is absent. The control in each test asserts the same call
-DID log (an identifier or the tag is present), so an absence cannot come from
+DID log (the line's tag or fixed text is present), so an absence cannot come from
 nothing having been captured.
 """
 

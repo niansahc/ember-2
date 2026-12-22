@@ -82,15 +82,15 @@ class MemoryStorage:
 
         Atomic and exclusive (ADR-039): a name already taken, by this process
         or another, raises RecordExistsError and leaves the existing record
-        untouched. The log names the type folder and the file (a timestamp),
-        never record content.
+        untouched. The log names the type folder only: the file name is
+        the record ID.
         """
         try:
             safe_create_json(file_path, data)
         except RecordExistsError:
             logger.error(
-                "[VAULT] Filename collision, record not written: %s/%s",
-                file_path.parent.name, file_path.name,
+                "[VAULT] Filename collision, record not written: %s",
+                file_path.parent.name,
             )
             raise
 

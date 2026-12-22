@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -13,10 +12,6 @@ from src.safety.models import SafetyReviewResult, SafetyTriggerResult
 _log_timestamps = utc_log_timestamp_source()
 
 
-def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 class SafetyReviewLogger:
     """Writes a governance audit trail to logs/safety_reviews/.
 
@@ -26,17 +21,9 @@ class SafetyReviewLogger:
     instead, and why it's enough for the log's actual job (proof review
     ran, why it triggered, what it decided -- see docs/NIST_AI_RMF.md):
 
-      - character lengths and SHA-256 hashes of user_message/
-        draft_response/final_response. A hash is not the text (one-way,
-        non-reversible) and lets exact-repeat detection across entries
-        (the repetition-loop diagnostic docs/KNOWN_ISSUES.md B-LOOP-001
-        already names as wanted) without ever storing or re-reading
-        content.
-      - session_id, already available to both callers. The vault, not
-        this log, is the system of record for the actual text (CLAUDE.md
-        rule 2) -- session_id plus this entry's own timestamp is enough
-        for someone with vault access to locate the corresponding
-        memory/conversation/ records if the real words are ever needed.
+      - character lengths of user_message/draft_response/final_response.
+        No hashes: a short message ("yes") can be recovered from its hash
+        by guessing. No session_id: a session ID is vault content.
       - trigger/review/metadata sections, which were already
         content-free (SafetyReviewResult.log_payload() only ever
         returned {triggered, outcome, rules}, per ADR-035's context
@@ -61,7 +48,6 @@ class SafetyReviewLogger:
         draft_response: str,
         trigger_result: SafetyTriggerResult,
         review_result: SafetyReviewResult,
-        session_id: str | None = None,
     ) -> Path:
         timestamp = _log_timestamps.next()
         file_path = self.log_dir / f"{timestamp}.json"
@@ -71,13 +57,9 @@ class SafetyReviewLogger:
 
         payload = {
             "timestamp": timestamp,
-            "session_id": session_id,
             "user_message_length": len(user_message),
-            "user_message_sha256": _sha256(user_message),
             "draft_response_length": len(draft_response),
-            "draft_response_sha256": _sha256(draft_response),
             "final_response_length": len(final_response),
-            "final_response_sha256": _sha256(final_response),
             "trigger": {
                 "triggered": trigger_result.triggered,
                 "triggered_by": trigger_result.triggered_by,

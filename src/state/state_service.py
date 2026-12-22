@@ -223,7 +223,7 @@ class StateService:
         try:
             safe_create_json(file_path, data)
         except RecordExistsError:
-            logger.error("[STATE_SERVICE] Filename collision, record not written: %s", filename)
+            logger.error("[STATE_SERVICE] Filename collision, record not written: %s", record.type)
             raise
 
         return file_path
@@ -398,8 +398,8 @@ class StateService:
         )
         self.write(tombstone)
         logger.info(
-            "[STATE] resolve_record: appended tombstone for %s (type=%s resolution=%s)",
-            record_id, target.type, resolution,
+            "[STATE] resolve_record: appended tombstone (type=%s resolution=%s)",
+            target.type, resolution,
         )
         return True
 

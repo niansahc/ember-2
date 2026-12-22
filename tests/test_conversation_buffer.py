@@ -407,10 +407,8 @@ def test_session_change_logs_clearing(caplog):
     with caplog.at_level(logging.INFO, logger="ember.conversation_buffer"):
         store.get(None, "sess_B")
 
-    assert any(
-        "[BUFFER] Evicted" in r.message and "sess_A" in r.message
-        for r in caplog.records
-    )
+    assert "[BUFFER] Evicted least recently used buffer" in caplog.messages
+    assert "sess_A" not in caplog.text
 
 
 # ---------------------------------------------------------------------------

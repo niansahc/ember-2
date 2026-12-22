@@ -27,7 +27,7 @@ def test_session_title_not_logged(caplog):
     with caplog.at_level(logging.INFO):
         create_session("sess_test_log_001", f"{SENTINEL} title", test=True)
     text = _text(caplog)
-    assert "sess_test_log_001" in text   # control: the call logged
+    assert "Created session" in text     # control: the call logged
     assert SENTINEL not in text
 
 
@@ -35,9 +35,9 @@ def test_project_name_not_logged(caplog):
     from src.memory.project import create_project
 
     with caplog.at_level(logging.INFO):
-        project = create_project(f"{SENTINEL} project")
+        create_project(f"{SENTINEL} project")
     text = _text(caplog)
-    assert project["id"] in text         # control: the call logged
+    assert "Created project" in text     # control: the call logged
     assert SENTINEL not in text
 
 
@@ -45,9 +45,9 @@ def test_timer_label_not_logged(caplog):
     from src.state.timer_service import start_timer
 
     with caplog.at_level(logging.INFO):
-        record = start_timer(f"{SENTINEL} label", "sess_test_log_002")
+        start_timer(f"{SENTINEL} label", "sess_test_log_002")
     text = _text(caplog)
-    assert record.metadata["timer_id"] in text   # control: the call logged
+    assert "[TIMER] Started" in text     # control: the call logged
     assert SENTINEL not in text
 
 

@@ -26,7 +26,7 @@ def print_logs(limit: int = 10):
     """Print governance summaries for the most recent safety review logs.
 
     No response or message text is ever printed -- logs written after
-    the #151 fix carry only lengths/hashes/session_id, never content
+    the #151 fix carry only lengths and labels, never content
     (see src/safety/review_logger.py). Older logs may still carry
     user_message/draft_response/final_response on disk; this tool does
     not read or display those fields even when present, so it can't
@@ -63,7 +63,6 @@ def print_logs(limit: int = 10):
 
         print("=" * 60)
         print(f"Time: {log.get('timestamp', 'unknown')}")
-        print(f"Session: {log.get('session_id', 'unknown')}")
         print(f"Triggered: {trigger.get('triggered', False)}")
         print(f"Signals: {trigger.get('triggered_by', [])}")
         print(f"Review Outcome: {review.get('outcome', 'unknown')}")

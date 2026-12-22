@@ -35,7 +35,7 @@ preserved.
 
 Accepted limitation (#151, closed): review_logger.py no longer writes
 user_message/draft_response text into new log entries at all -- only
-lengths, SHA-256 hashes, and session_id. .get("user_message")/
+lengths. .get("user_message")/
 .get("draft_response") below degrade to "" on those entries (no
 match, no crash), so this script's keyword-substring analysis is
 permanently bounded to logs written before that fix (the newest is

@@ -251,8 +251,8 @@ class StateExtractor:
             )
             records.append(record)
             logger.info(
-                "[STATE_EXTRACT] Found: %s (confidence: %s, timestamp: %s)",
-                state_type, confidence, record.timestamp,
+                "[STATE_EXTRACT] Found: %s (confidence: %s)",
+                state_type, confidence,
             )
 
         if records:

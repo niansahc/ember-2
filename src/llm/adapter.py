@@ -328,15 +328,12 @@ class StatusSignal:
     name: str  # "review_pending" or "review_complete"
 
 
-def _log_buffer_turn(session_id, vault_path, buf) -> None:
-    """Runtime confirmation for issue #133: which conversation's history a
-    prompt is about to be built from. Session id, vault folder name and turn
-    count only; never turn text."""
+def _log_buffer_turn(vault_path, buf) -> None:
+    """Runtime confirmation for issue #133: how much history a prompt is about
+    to be built from. Vault folder name and turn count only; never turn text
+    or the session id."""
     vault_label = os.path.basename(str(vault_path)) if vault_path else "none"
-    logger.info(
-        "[BUFFER] turn session=%s vault=%s turns=%d",
-        session_id, vault_label, len(buf.buffer),
-    )
+    logger.info("[BUFFER] turn vault=%s turns=%d", vault_label, len(buf.buffer))
 
 
 def _commit_delivery(context_packet) -> None:
@@ -571,7 +568,6 @@ class LLMAdapter:
                 draft_response=draft_response,
                 trigger_result=trigger_result,
                 review_result=review_result,
-                session_id=session_id,
             )
 
             _log_safety_review_path(log_path)
@@ -759,7 +755,6 @@ class LLMAdapter:
                 draft_response=full_response,
                 trigger_result=trigger_result,
                 review_result=review_result,
-                session_id=session_id,
             )
 
             if review_result.outcome == "revise" and review_result.reviewed_text:
@@ -804,7 +799,7 @@ class LLMAdapter:
         """
         buf = self.conversation_buffer_for(session_id, vault_path)
         build_kwargs["conversation_buffer"] = buf
-        _log_buffer_turn(session_id, vault_path, buf)
+        _log_buffer_turn(vault_path, buf)
         if self._is_cloud_model(self.model):
             system_prompt = self.prompt_builder.build_prompt(
                 context_packet, **build_kwargs

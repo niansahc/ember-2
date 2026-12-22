@@ -1,0 +1,515 @@
+"""
+tests/test_log_id_privacy.py
+
+Session and record IDs are vault content, and so are the names of the files
+that hold the records (a record's file name is its ID). None of them may reach
+a file under logs/ or the application log.
+
+Every ID, file name and vault folder here is a sentinel. Each absence check
+has a control in the same test: the line or entry was written, so the check
+covered it. All data is synthetic and every vault is a tmp_path.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import logging
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import src.api.main as main
+import src.api.openai_adapter as openai_adapter
+import src.core.config as config
+import src.core.jsonio as jsonio
+import src.llm.vision_service as vision_service
+import src.memory.lodestone_service as lodestone_service
+import src.memory.project as project_mod
+import src.memory.session as session_mod
+import src.state.timer_service as timer_service
+import src.tasks.task_handler as task_handler
+from src.context.conversation_buffer import ConversationBufferStore
+from src.context.models import ContextPacket
+from src.core.config import vault_binding
+from src.core.jsonio import RecordExistsError
+from src.memory.storage import MemoryStorage
+from src.retrieval.vector_index import VectorIndex
+from src.safety.models import SafetyReviewResult, SafetyTriggerResult
+from src.safety.review_logger import SafetyReviewLogger
+from src.state.state_extractor import StateExtractor
+from src.state.state_service import StateService
+from src.tasks.task_service import TaskService
+from tests.conftest import UI_FIXTURE_API_KEY, PinnedSource
+
+_SRC = Path(__file__).resolve().parents[1] / "src"
+_ID = "SENTINEL_ID"
+_KEY = {"X-API-Key": UI_FIXTURE_API_KEY}
+
+
+@pytest.fixture
+def vault(tmp_path):
+    """A bound vault whose folder name is a sentinel, so a logged path shows."""
+    root = tmp_path / "SENTINEL_VAULT"
+    root.mkdir()
+    with vault_binding(root):
+        yield root
+
+
+# ---------------------------------------------------------------------------
+# logs/audit/, [AUTH] and [ORIGIN]
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def audit_entries(tmp_path, monkeypatch):
+    """Callable returning every audit entry written so far."""
+    log_dir = tmp_path / "audit"
+    log_dir.mkdir()
+    monkeypatch.setattr(main, "_AUDIT_LOG_DIR", log_dir)
+    return lambda: [json.loads(line) for f in sorted(log_dir.iterdir())
+                    for line in f.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("method, path, headers, status, pattern", [
+    pytest.param("GET", f"/v1/conversations/{_ID}", _KEY, 404,
+                 "/v1/conversations/{session_id}", id="not-found"),
+    pytest.param("GET", f"/v1/conversations/{_ID}", {}, 401,
+                 "/v1/conversations/{session_id}", id="no-key"),
+    pytest.param("DELETE", f"/v1/conversations/{_ID}", {**_KEY, "Origin": "http://foreign.example"}, 403,
+                 "/v1/conversations/{session_id}", id="foreign-origin"),
+    pytest.param("PUT", f"/v1/conversations/{_ID}", _KEY, 405,
+                 "/v1/conversations/{session_id}", id="wrong-method"),
+    pytest.param("GET", f"/v1/projects/{_ID}/conversations", _KEY, 404,
+                 "/v1/projects/{project_id}/conversations", id="nested"),
+    pytest.param("GET", f"/v1/no-such-route/{_ID}", _KEY, 200, "/{path:path}", id="ui-fallback"),
+    pytest.param("POST", f"/no-such-route/{_ID}", _KEY, 405, "/{path:path}", id="unknown-post"),
+    pytest.param("GET", f"/assets/{_ID}.js", _KEY, 404, "/assets", id="static-file"),
+    pytest.param("POST", "/v1/chat/completions", {}, 401, "/v1/chat/completions", id="chat-router"),
+    pytest.param("POST", "/ingest/upload", {}, 401, "/ingest/upload", id="ingest-router"),
+])
+def test_audit_log_holds_the_route_pattern_not_the_path(
+    loopback_keyed_client, audit_entries, caplog, method, path, headers, status, pattern,
+):
+    with caplog.at_level(logging.INFO, logger="ember"):
+        response = loopback_keyed_client.request(method, path, headers=headers)
+    assert response.status_code == status
+    [entry] = audit_entries()
+    # The pattern doubles as the control: the entry was written for this route.
+    assert (entry["path"], entry["status"]) == (pattern, status)
+    ember_lines = [r.getMessage() for r in caplog.records if r.name.startswith("ember")]
+    assert _ID not in "".join(ember_lines)
+    if status in (401, 403):
+        assert any(pattern in m for m in ember_lines if m.startswith(("[AUTH]", "[ORIGIN]")))
+
+
+def test_every_route_with_a_parameter_logs_its_pattern(loopback_keyed_client, audit_entries):
+    """Requests carry no key, so each stops at the key gate and no handler runs."""
+    routes = [(method, route.path) for route in main.app.routes
+              for method in sorted(getattr(route, "methods", None) or ())
+              if "{" in route.path and route.path != "/{path:path}"]
+    for method, pattern in routes:
+        path = re.sub(r"\{[^}]+\}", _ID, pattern)
+        assert loopback_keyed_client.request(method, path).status_code == 401
+    assert ("DELETE", "/v1/conversations/{session_id}") in routes
+    assert [(e["method"], e["path"]) for e in audit_entries()] == routes
+
+
+# ---------------------------------------------------------------------------
+# logs/safety_reviews/ and logs/vision/
+# ---------------------------------------------------------------------------
+
+
+def test_safety_review_entry_has_no_session_id_and_no_hashes(tmp_path):
+    path = SafetyReviewLogger(log_dir=tmp_path).log(
+        ContextPacket(user_message="yes", memory_items=[], reflection_items=[]), "draft",
+        SafetyTriggerResult(triggered=True, triggered_by=["dual_use"], notes=[]),
+        SafetyReviewResult(triggered=True, outcome="allow", rules=[], critique=None,
+                           reviewed_text=None, refusal_message=None),
+    )
+    content = path.read_text(encoding="utf-8")
+    entry = json.loads(content)
+    assert "session_id" not in entry
+    assert not re.search(r"sha256|[0-9a-f]{64}", content)
+    assert entry["user_message_length"] == 3  # control: the entry was written
+
+
+def test_vision_log_drops_a_session_id(tmp_path, monkeypatch):
+    monkeypatch.setattr(vision_service, "_LOG_DIR", tmp_path)
+    vision_service._log_vision("vision_triggered", session_id=_ID, image_count=3)
+    [log_file] = tmp_path.iterdir()
+    content = log_file.read_text(encoding="utf-8")
+    assert _ID not in content and "session_id" not in content
+    assert json.loads(content)["image_count"] == 3  # control: same call, kept field
+
+
+# ---------------------------------------------------------------------------
+# Application log: one runner per audited line
+# ---------------------------------------------------------------------------
+
+
+def _raise_exists(*args, **kwargs):
+    raise RecordExistsError("synthetic")
+
+
+def _raise_os(*args, **kwargs):
+    raise OSError("synthetic")
+
+
+def _cascade_delete(vault, monkeypatch):
+    folder = vault / "memory" / "state"
+    folder.mkdir(parents=True)
+    (folder / f"{_ID}.json").write_text(
+        json.dumps({"id": _ID, "metadata": {"session_id": _ID}}), encoding="utf-8")
+    main._cascade_soft_delete(_ID)
+
+
+def _pending(vault, monkeypatch, **metadata):
+    """The adapter's state service on `vault`, holding one pending record with
+    a sentinel id."""
+    service = StateService(vault_path=vault)
+    monkeypatch.setattr(openai_adapter, "state_service", service)
+    record = service.make_record("pending_confirmation", "Synthetic offer.", metadata=metadata)
+    record.id = _ID
+    service.write(record)
+    return service, record
+
+
+def _resolve_unsent(vault, monkeypatch):
+    _pending(vault, monkeypatch)
+    openai_adapter._resolve_unsent_pending(_ID)
+
+
+def _resolve_original(vault, monkeypatch):
+    openai_adapter._resolve_original_pending(_pending(vault, monkeypatch)[1])
+
+
+def _pending_not_written(vault, monkeypatch):
+    _pending(vault, monkeypatch, session_id=_ID, query="q")
+    openai_adapter._write_pending_record("Offer.", "other", _ID, only_if_session_free=True)
+
+
+def _pending_duplicate(vault, monkeypatch):
+    _pending(vault, monkeypatch, session_id=_ID, query="q")
+    openai_adapter._write_pending_record("Offer.", "q", _ID)
+
+
+def _generated_session(vault, monkeypatch):
+    monkeypatch.setattr(openai_adapter.uuid, "uuid4", lambda: SimpleNamespace(hex=_ID))
+    assert _ID in openai_adapter._extract_session_id(SimpleNamespace(headers={}))
+
+
+def _buffer_evicted(vault, monkeypatch):
+    store = ConversationBufferStore(max_buffers=1)
+    store.get(None, _ID)
+    store.get(None, "sess_test_002")
+
+
+def _session_create(vault, monkeypatch):
+    session_mod.create_session(_ID, "Synthetic")
+
+
+def _session_update(vault, monkeypatch):
+    session_mod.create_session(_ID, "Synthetic")
+    session_mod.update_session(_ID, project_id=f"{_ID}_PROJECT")
+
+
+def _session_delete(vault, monkeypatch):
+    session_mod.create_session(_ID, "Synthetic")
+    session_mod.delete_session(_ID)
+
+
+def _corrupt(folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{_ID}.json"
+    path.write_text("{not json", encoding="utf-8")
+    return path
+
+
+def _session_corrupt(vault, monkeypatch):
+    _corrupt(vault / "memory" / "session")
+    monkeypatch.setattr(MemoryStorage, "read_json", _raise_os)
+    session_mod.list_sessions()
+
+
+def _project_corrupt(vault, monkeypatch):
+    _corrupt(vault / "memory" / "project")
+    monkeypatch.setattr(MemoryStorage, "read_json", _raise_os)
+    project_mod.list_projects()
+
+
+def _project_create(vault, monkeypatch):
+    monkeypatch.setattr(project_mod, "_generate_project_id", lambda: _ID)
+    project_mod.create_project("Synthetic")
+
+
+def _project_update(vault, monkeypatch):
+    _project_create(vault, monkeypatch)
+    project_mod.update_project(_ID, name="Renamed")
+
+
+def _project_delete(vault, monkeypatch):
+    _project_create(vault, monkeypatch)
+    project_mod.delete_project(_ID)
+
+
+def _lodestone_update(vault, monkeypatch):
+    monkeypatch.setattr(lodestone_service, "_timestamps", PinnedSource(_ID, f"{_ID}-2"))
+    record = lodestone_service.write("synthetic value", "synthetic_category", confirmed=False)
+    assert lodestone_service.update(record["id"], {"user_note": "synthetic"})
+
+
+def _state_resolved(vault, monkeypatch):
+    assert _pending(vault, monkeypatch)[0].resolve_record(_ID, resolution="synthetic")
+
+
+def _state_collision(vault, monkeypatch):
+    monkeypatch.setattr("src.state.state_service.safe_create_json", _raise_exists)
+    record = StateService.make_record("open_loop", "Synthetic.")
+    record.id = record.timestamp = _ID
+    with pytest.raises(RecordExistsError):
+        StateService(vault_path=vault).write(record)
+
+
+def _state_found(vault, monkeypatch):
+    monkeypatch.setattr("src.state.state_service._state_timestamps",
+                        SimpleNamespace(next=lambda: _ID))
+    records = StateExtractor.__new__(StateExtractor)._parse_response(json.dumps({"extractions": [
+        {"type": "open_loop", "text": "finish the synthetic report draft", "confidence": "high"}]}))
+    assert [r.timestamp for r in records] == [_ID]
+
+
+def _timer_started(vault, monkeypatch):
+    monkeypatch.setattr(timer_service, "_new_timer_id", lambda: _ID)
+    return timer_service.start_timer("synthetic", _ID, service=StateService(vault_path=vault))
+
+
+def _timer_stopped(vault, monkeypatch):
+    timer_service._write_stop(_timer_started(vault, monkeypatch), StateService(vault_path=vault))
+
+
+def _task_offer(vault, monkeypatch):
+    monkeypatch.setattr(task_handler, "_pending_offers", {})
+    task_handler.store_pending_offer(_ID, "Synthetic task")
+
+
+def _task_collision(vault, monkeypatch):
+    monkeypatch.setattr("src.tasks.task_service.safe_create_json", _raise_exists)
+    record = TaskService.make_record(title="Synthetic", status="active", source="test", text="x")
+    record.id = record.timestamp = _ID
+    with pytest.raises(RecordExistsError):
+        TaskService(vault_path=vault).write(record)
+
+
+def _storage_collision(vault, monkeypatch):
+    path = _corrupt(vault / "memory" / "journal")
+    with pytest.raises(RecordExistsError):
+        MemoryStorage().create_json(path, {})
+
+
+def _json_read(vault, monkeypatch):
+    jsonio.safe_read_json(_corrupt(vault / "memory" / "journal"), default=None)
+
+
+def _json_read_elsewhere(vault, monkeypatch):
+    jsonio.safe_read_json(_corrupt(vault), default=None)
+
+
+def _json_write(vault, monkeypatch):
+    jsonio._write_failed(vault / "memory" / "journal" / f"{_ID}.json", OSError("synthetic"))
+
+
+def _index(vault, content="[]"):
+    path = vault / "state_index.json"
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _index_missing(vault, monkeypatch):
+    VectorIndex().load_index(vault / "state_index.json")
+
+
+def _index_oversized(vault, monkeypatch):
+    index = VectorIndex()
+    index.max_index_size_mb = -1
+    index.load_index(_index(vault))
+
+
+def _index_not_a_list(vault, monkeypatch):
+    VectorIndex().load_index(_index(vault, "{}"))
+
+
+def _index_failed(vault, monkeypatch):
+    monkeypatch.setattr("src.retrieval.vector_index.safe_read_json", _raise_os)
+    VectorIndex().load_index(_index(vault))
+
+
+def _vault_bind(vault, monkeypatch):
+    monkeypatch.setattr(config, "_vault_path_override", str(vault / "other"))
+    config.spawn_vault_bound_thread(lambda: None, vault=vault).join(10)
+
+
+# site -> (run, how the line it logs must start)
+APP_LOG_SITES = {
+    "cascade_delete": (_cascade_delete, "[CASCADE_DELETE] Soft-deleted 1 derived records"),
+    "resolve_unsent": (_resolve_unsent, "[ASK_FIRST] Resolved pending: its reply was not stored"),
+    "resolve_original": (_resolve_original, "[CONFIRM] Resolved original pending append-only"),
+    "pending_not_written": (_pending_not_written, "[ASK_FIRST] Not written"),
+    "pending_duplicate": (_pending_duplicate, "[ASK_FIRST] Duplicate suppressed"),
+    "generated_session": (_generated_session, "[SESSION] No X-Session-ID header"),
+    "buffer_evicted": (_buffer_evicted, "[BUFFER] Evicted least recently used buffer"),
+    "session_create": (_session_create, "Created session"),
+    "session_update": (_session_update, "Updated session"),
+    "session_delete": (_session_delete, "Soft-deleted session"),
+    "session_corrupt": (_session_corrupt, "Skipping corrupt session file"),
+    "project_create": (_project_create, "Created project"),
+    "project_update": (_project_update, "Updated project"),
+    "project_delete": (_project_delete, "Soft-deleted project"),
+    "project_corrupt": (_project_corrupt, "Skipping corrupt project file"),
+    "lodestone_update": (_lodestone_update, "[LODESTONE] Updated record"),
+    "state_resolved": (_state_resolved, "[STATE] resolve_record: appended tombstone"),
+    "state_collision": (_state_collision, "[STATE_SERVICE] Filename collision"),
+    "state_found": (_state_found, "[STATE_EXTRACT] Found: open_loop"),
+    "timer_started": (_timer_started, "[TIMER] Started"),
+    "timer_stopped": (_timer_stopped, "[TIMER] Stopped"),
+    "task_offer": (_task_offer, "[TASK_HANDLER] Stored pending offer"),
+    "task_collision": (_task_collision, "[TASK_SERVICE] Filename collision"),
+    "storage_collision": (_storage_collision, "[VAULT] Filename collision, record not written: journal"),
+    "json_read": (_json_read, "[JSONIO] read failed: journal (JSONDecodeError)"),
+    "json_read_elsewhere": (_json_read_elsewhere, "[JSONIO] read failed: other (JSONDecodeError)"),
+    "json_write": (_json_write, "[JSONIO] write failed: journal (OSError)"),
+    "index_missing": (_index_missing, "[VECTOR_INDEX] Missing index"),
+    "index_oversized": (_index_oversized, "[VECTOR_INDEX] Skipping oversized index"),
+    "index_not_a_list": (_index_not_a_list, "[VECTOR_INDEX] Invalid index format"),
+    "index_failed": (_index_failed, "[VECTOR_INDEX] Failed to load index"),
+    "vault_bind": (_vault_bind, "[VAULT_BIND] vault swapped mid-flight"),
+}
+
+
+@pytest.mark.parametrize("site", APP_LOG_SITES)
+def test_app_log_line_carries_no_id_and_no_path(site, vault, monkeypatch, caplog):
+    run, line = APP_LOG_SITES[site]
+    with caplog.at_level(logging.INFO):
+        run(vault, monkeypatch)
+    assert "SENTINEL" not in "\n".join(caplog.messages)
+    # Control: the site logged its line, so the absence check covered it.
+    assert [m for m in caplog.messages if m.startswith(line)], caplog.messages
+
+
+# ---------------------------------------------------------------------------
+# Vault swap: the reason reaches the app log, the write block and the client
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def swap(tmp_path, monkeypatch, keyless_client):
+    """POST a swap to a vault whose folder name is a sentinel."""
+    root = tmp_path / "SENTINEL_VAULT"
+    root.mkdir()
+    monkeypatch.setenv("EMBER_DEV_MODE", "true")
+    monkeypatch.setenv("VAULT_PATH_TEST", str(root))
+    prior = config.get_vault_override()
+    yield lambda: keyless_client.post("/v1/developer/vault/swap", json={"vault_label": "test"})
+    config.allow_vault_writes()
+    config.clear_vault_path_override()
+    if prior[0] is not None:
+        config.set_vault_path_override(*prior)
+
+
+def _accessor_raises():
+    raise RuntimeError("SENTINEL_EXCEPTION")
+
+
+def _store_outside():
+    return SimpleNamespace(db_path=Path("SENTINEL_ELSEWHERE/memory.db"))
+
+
+@pytest.mark.parametrize("accessor, reason", [
+    pytest.param(_accessor_raises, "memory store failed to resolve: RuntimeError", id="exception"),
+    pytest.param(_store_outside, "memory store resolved outside the requested vault", id="outside"),
+])
+def test_failed_swap_reason_carries_no_exception_text_and_no_path(
+    swap, monkeypatch, caplog, accessor, reason,
+):
+    monkeypatch.setattr(main, "_get_memory_store", accessor)
+    with caplog.at_level(logging.INFO):
+        response = swap()
+        with pytest.raises(config.VaultWriteBlocked):
+            StateService().write(StateService.make_record("open_loop", "Synthetic."))
+    assert response.status_code == 500
+    assert response.json()["detail"] == f"Vault swap not verified: {reason}"
+    lines = [m for m in caplog.messages if m.startswith(("[VAULT_SWAP]", "[VAULT_BLOCK]"))]
+    assert len(lines) == 2 and all(reason in m for m in lines)
+    assert "SENTINEL" not in "\n".join(caplog.messages)
+
+
+def test_wrong_active_vault_reason_carries_no_path(vault):
+    assert main._verify_active_vault(vault / "other") == "active vault is not the requested one"
+
+
+def test_verified_swap_logs_the_label_not_the_path(swap, caplog):
+    with caplog.at_level(logging.INFO):
+        assert swap().status_code == 200
+    assert "[VAULT_SWAP] verified vault test" in caplog.messages
+    assert "SENTINEL" not in "\n".join(caplog.messages)
+
+
+# ---------------------------------------------------------------------------
+# Source guard: a new log line has to keep IDs and paths out
+# ---------------------------------------------------------------------------
+
+_LEVELS = {"debug", "info", "warning", "error", "exception", "critical"}
+_ID_OR_PATH = re.compile(
+    r"^(id|(.*_)?(session|record|project|task|timer|pending)(_id)|evicted_session|(.*_)?path)$")
+# Debug-gated (EMBER_DEBUG): the review log's own file name, a write time.
+_ALLOWED = {("llm/adapter.py", "log_path")}
+
+
+def _logged_names(node):
+    """Identifiers whose value a logged expression prints. A file's .name, a
+    length, a type and a comparison print something else."""
+    if isinstance(node, ast.Compare) or (isinstance(node, ast.Attribute) and node.attr == "name"):
+        return
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("len", "type"):
+        return
+    if isinstance(node, ast.Name):
+        yield node.id
+    elif isinstance(node, ast.Attribute):
+        yield node.attr
+    elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
+        yield str(node.slice.value)
+    else:
+        for child in ast.iter_child_nodes(node):
+            yield from _logged_names(child)
+
+
+def _ids_and_paths_logged(source: str) -> list[tuple[int, str]]:
+    return [(call.lineno, name) for call in ast.walk(ast.parse(source))
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+            and call.func.attr in _LEVELS
+            for arg in call.args for name in _logged_names(arg) if _ID_OR_PATH.match(name)]
+
+
+def test_no_logger_call_in_src_is_passed_an_id_or_a_path():
+    found = []
+    for file in sorted(_SRC.rglob("*.py")):
+        relative = file.relative_to(_SRC).as_posix()
+        found += [f"{relative}:{line} {name}"
+                  for line, name in _ids_and_paths_logged(file.read_text(encoding="utf-8-sig"))
+                  if (relative, name) not in _ALLOWED]
+    assert found == []
+
+
+@pytest.mark.parametrize("call, flagged", [
+    pytest.param("logger.info('x %s', session_id)", True, id="control-name"),
+    pytest.param("logger.info('x %s', record.id)", True, id="control-attribute"),
+    pytest.param("logger.info('x %s', meta['timer_id'])", True, id="control-key"),
+    pytest.param("logger.info(f'x {file_path}')", True, id="control-f-string"),
+    pytest.param("logger.info('x %s', index_path.name)", False, id="file-name"),
+    pytest.param("logger.info('x %s', project_id is not None)", False, id="comparison"),
+    pytest.param("logger.info('x %d', len(session_id))", False, id="length"),
+])
+def test_guard_flags_ids_and_paths(call, flagged):
+    assert bool(_ids_and_paths_logged(call)) == flagged

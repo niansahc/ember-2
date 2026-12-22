@@ -86,9 +86,9 @@ def test_second_record_with_a_taken_name_raises_and_keeps_the_first(
     )
 
 
-def test_task_collision_log_carries_no_title(tmp_path, caplog):
-    """The task filename holds a slug of the title (user content); the
-    collision log names the timestamp only."""
+def test_task_collision_log_carries_no_title_and_no_timestamp(tmp_path, caplog):
+    """The task filename holds the record timestamp and a slug of the title
+    (user content); the collision log carries neither."""
     service = TaskService(vault_path=tmp_path)
     service.write(_task_record("one"))
 
@@ -97,7 +97,8 @@ def test_task_collision_log_carries_no_title(tmp_path, caplog):
             service.write(_task_record("two"))
 
     messages = " ".join(r.getMessage() for r in caplog.records)
-    assert FIXED_TS in messages
+    assert "[TASK_SERVICE] Filename collision" in messages
+    assert FIXED_TS not in messages
     assert "synthetic-task" not in messages
 
 

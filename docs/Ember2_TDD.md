@@ -2399,7 +2399,7 @@ All non-health-check requests are logged to `logs/audit/YYYY-MM-DD.log` as JSON 
 {"ts": "2026-03-23T16:00:00+00:00", "method": "POST", "path": "/v1/chat/completions", "ip": "100.84.178.124", "status": 200, "ms": 1243}
 ```
 
-Both authenticated (200) and rejected (401) requests are captured. Audit middleware wraps the auth middleware so all outcomes are recorded.
+`path` is the route pattern (`/v1/conversations/{session_id}`), never the concrete path, so no session or record ID is logged. Both authenticated (200) and rejected (401) requests are captured. Audit middleware wraps the auth middleware so all outcomes are recorded.
 
 ## 31.8 Remaining Work Before Multi-User Deployment
 

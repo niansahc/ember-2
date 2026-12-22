@@ -236,7 +236,7 @@ def test_grounding_check_and_revision_each_log_a_line(telemetry_on, caplog, monk
     assert check["num_predict"] == "50" and check["think"] == "unset"
     assert check["done_reason"] == "length" and check["eval"] == "50"
     assert (revision["tag"], revision["step"]) == ("GROUNDING", "revision")
-    assert revision["num_predict"] == "unset" and revision["num_ctx"] == "unset"
+    assert revision["num_predict"] == "unset" and revision["num_ctx"] == "16384"
     assert PROMPT_SENTINEL not in caplog.text
 
 

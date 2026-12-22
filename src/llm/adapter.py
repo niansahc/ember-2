@@ -165,14 +165,6 @@ def list_generation_models() -> list[str]:
         logger.warning("[GENERATION_HOST] Could not list models: %s", type(exc).__name__)
         return []
 
-# Ceiling on the *computed* num_ctx default (the 80%-of-declared path in
-# LLMAdapter._get_num_ctx). Long-context models declare windows up to 262144;
-# 80% of that is a ~200k KV cache allocated by default on a personal machine.
-# 32768 is the value qwen3:8b already resolved to, so applying this ceiling is
-# a no-op for the shipped model. An explicit `context_length` preference is
-# not subject to it.
-DEFAULT_NUM_CTX_CEILING = 32768
-
 # Output cap sent to the cloud providers (Anthropic, OpenAI).
 CLOUD_MAX_TOKENS = 4096
 
@@ -211,6 +203,7 @@ from src.llm.aux_client import (
     AUX_SUMMARY_TIMEOUT_S,
     aux_chat,
 )
+from src.llm.context_size import num_ctx_for
 from src.llm.prompt_builder import PromptBuilder
 from src.llm.prompt_guardrail import OLLAMA_NUM_PREDICT, trim_to_fit
 from src.llm.refusal import RefusalText, is_review_refusal
@@ -939,53 +932,11 @@ class LLMAdapter:
     def _get_num_ctx(self, model: str | None = None) -> int:
         """Resolve num_ctx for an Ollama call.
 
-        B-QUAL-001 (2026-04-26): qwen3:8b was running at runtime KvSize=4096
-        because num_ctx was not being set in chat options, so Ollama clamped
-        to its own default. Message truncation with keep=4 dropped the system
-        prompt and the model collapsed to non-English token distribution.
-
-        Resolution order:
-          1. Explicit user preference (`context_length`) is used if set.
-          2. Otherwise default to 80% of the model's true context window from
-             MODEL_CONTEXT_WINDOWS, leaving headroom for response generation,
-             capped at DEFAULT_NUM_CTX_CEILING.
-          3. Unknown models fall back to a conservative 8192 base.
-        Final value is clamped to [2048, declared], where `declared` is the
-        model's own context window - not a fixed upper constant. A preference
-        above the model's window therefore does not win; it clamps.
-
-        The ceiling in step 2 applies to the computed default only. Modern
-        models declare windows up to 262144, and 80% of that is a ~200k KV
-        cache allocated by default on a personal machine. A user who wants
-        that can still ask for it explicitly via `context_length`.
-
-        Args:
-            model: Per-call model override (matches _chat_ollama / _chat_ollama_stream
-                signatures). Falls back to self.model.
+        The shared value for this model on the generation host (ADR-051,
+        src/llm/context_size.py). `model` is the per-call override; it falls
+        back to self.model.
         """
-        from src.context.conversation_buffer import MODEL_CONTEXT_WINDOWS
-        from src.core.preferences import get as get_pref
-
-        resolved_model = model or self.model
-        declared = MODEL_CONTEXT_WINDOWS.get(resolved_model, 8192)
-        model_default = min(int(declared * 0.8), DEFAULT_NUM_CTX_CEILING)
-
-        # Honor explicit user preference if set; missing falls back to
-        # model-aware default.
-        val = get_pref("context_length", None)
-        if val is None:
-            val = model_default
-        else:
-            try:
-                val = int(val)
-            except (TypeError, ValueError):
-                val = model_default
-
-        # Clamp to the model's true declared ceiling. A user preference
-        # of e.g. 200000 must not resolve to 131072 when the model only
-        # supports 40960 -- Ollama would silently truncate at the real
-        # ceiling and the response would degrade.
-        return max(2048, min(declared, val))
+        return num_ctx_for(model or self.model, _generation_host_url())
 
     def _chat_ollama(
         self, system_prompt: str, user_message: str,
@@ -1437,6 +1388,7 @@ class LLMAdapter:
             ],
             options={
                 "temperature": 0.3,
+                "num_ctx": num_ctx_for(get_ember_auxiliary_model()),
             },
             # think=False: same summaries, about a third of the latency.
             think=False,
@@ -1465,6 +1417,7 @@ class LLMAdapter:
             ],
             options={
                 "temperature": 0.2,
+                "num_ctx": num_ctx_for(get_ember_auxiliary_model()),
             },
             # think=False: critique verdicts and JSON validity held or
             # improved on synthetic drafts, and thinking added seconds to a

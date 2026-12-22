@@ -23,6 +23,7 @@ import ollama
 
 from src.core.config import get_ember_auxiliary_model, get_private_vault_path
 from src.llm import generation_telemetry as telemetry
+from src.llm.context_size import num_ctx_for
 from src.memory import lodestone_service
 from src.memory.service import MemoryService
 from src.tiering.source_bound import bound_tier
@@ -161,11 +162,12 @@ def _ollama_text(prompt: str, num_predict: int) -> str | None:
     """Single-message Ollama call with deterministic settings. Returns None on
     error so callers short-circuit cleanly."""
     try:
+        model = get_ember_auxiliary_model()
         result = telemetry.timed_chat(
             ollama.chat, tag="LODESTONE_SYNTHESIS", step="stage",
-            model=get_ember_auxiliary_model(),
+            model=model,
             messages=[{"role": "user", "content": prompt}],
-            options={"temperature": 0.0, "num_predict": num_predict},
+            options={"temperature": 0.0, "num_predict": num_predict, "num_ctx": num_ctx_for(model)},
             think=False,
         )
         return (result.get("message") or {}).get("content", "").strip()

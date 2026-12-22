@@ -59,11 +59,12 @@ def test_rewrite_cut_at_the_cap_is_never_returned(rewrite, step):
 def test_rewrite_request_turns_thinking_off_and_sets_the_context(rewrite, step):
     """Thinking tokens count against the 500-token cap, and an unset
     num_ctx leaves the context size to the server default."""
-    from src.llm.aux_client import AUX_NUM_CTX
+    from src.core.config import get_ember_auxiliary_model
+    from src.llm.context_size import num_ctx_for
 
     _, kwargs = _run(rewrite, _reply("The release moved to Thursday.", "stop"))
     assert _think_off(kwargs)
-    assert kwargs["options"]["num_ctx"] == AUX_NUM_CTX
+    assert kwargs["options"]["num_ctx"] == num_ctx_for(get_ember_auxiliary_model())
 
 
 @pytest.mark.parametrize("rewrite, step", _REWRITES)

@@ -24,6 +24,7 @@ import httpx
 from src.core.config import get_ollama_base_url
 from src.core.timestamps import utc_log_timestamp_source
 from src.llm import generation_telemetry as telemetry
+from src.llm.context_size import num_ctx_for
 
 logger = logging.getLogger("ember.grounding_check")
 
@@ -120,7 +121,7 @@ async def run_grounding_check(
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False,
-                "options": {"temperature": 0, "num_predict": 50},
+                "options": {"temperature": 0, "num_predict": 50, "num_ctx": num_ctx_for(model)},
             },
             timeout_s=30.0, step="check",
         )
@@ -155,6 +156,7 @@ async def run_revision_pass(
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False,
+                "options": {"num_ctx": num_ctx_for(model)},
             },
             timeout_s=60.0, step="revision",
         )

@@ -26,6 +26,7 @@ import ollama
 
 from src.core.config import get_ember_auxiliary_model
 from src.llm import generation_telemetry as telemetry
+from src.llm.context_size import num_ctx_for
 from src.state.models import VALID_STATE_CATEGORIES, StateRecord
 from src.state.state_service import StateService
 
@@ -174,7 +175,7 @@ class StateExtractor:
                 },
                 {"role": "user", "content": prompt},
             ],
-            options={"temperature": 0.1},
+            options={"temperature": 0.1, "num_ctx": num_ctx_for(self.model)},
             # think=False: extraction is a JSON classification; thinking only
             # added seconds per turn.
             think=False,

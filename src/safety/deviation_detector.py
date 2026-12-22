@@ -221,6 +221,7 @@ def _run_second_pass(
     import ollama
     from src.core.config import get_ember_auxiliary_model
     from src.llm import generation_telemetry as telemetry
+    from src.llm.context_size import num_ctx_for
 
     markers = pattern_class.get("markers", [])
     markers_text = "\n".join(f"- {m}" for m in markers)
@@ -242,11 +243,12 @@ def _run_second_pass(
         )
 
     try:
+        model = get_ember_auxiliary_model()
         result = telemetry.timed_chat(
             ollama.chat, tag="DEVIATION", step="second pass",
-            model=get_ember_auxiliary_model(),
+            model=model,
             messages=[{"role": "user", "content": prompt}],
-            options={"temperature": 0, "num_predict": 50},
+            options={"temperature": 0, "num_predict": 50, "num_ctx": num_ctx_for(model)},
             think=False,
         )
         answer = result["message"]["content"].strip()

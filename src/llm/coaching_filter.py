@@ -27,10 +27,10 @@ from src.core.timestamps import utc_log_timestamp_source
 from src.llm import edit_guard
 from src.llm.aux_client import (
     AUX_CHECK_TIMEOUT_S,
-    AUX_NUM_CTX,
     AUX_REWRITE_TIMEOUT_S,
     aux_chat,
 )
+from src.llm.context_size import num_ctx_for
 
 logger = logging.getLogger("ember.coaching_filter")
 
@@ -52,7 +52,7 @@ _TAIL_WINDOW = 200
 _SENTENCE_OPENING = re.compile(r"\s*(?:(?:so|and|but)\b,?\s*)?", re.IGNORECASE)
 
 # Options shared by the two Stage 2 rewrites (coaching, identity).
-_REWRITE_OPTIONS = {"temperature": 0.3, "num_predict": 500, "num_ctx": AUX_NUM_CTX}
+_REWRITE_OPTIONS = {"temperature": 0.3, "num_predict": 500}
 
 
 def _compile_patterns(pattern_strings: tuple[str, ...]) -> tuple[re.Pattern, ...]:
@@ -399,12 +399,13 @@ def _rewrite(text: str, matches: list[dict]) -> tuple[str, str]:
         # think=False: with thinking on, the thinking tokens spent the
         # 500-token cap and the rewrite stopped at it (2 of 2 rewrites in the
         # 2026-12-01 live run), cutting the reply mid-sentence.
+        model = get_ember_auxiliary_model()
         response = aux_chat(
             tag="COACHING_FILTER", step="rewrite",
             timeout_s=AUX_REWRITE_TIMEOUT_S,
-            model=get_ember_auxiliary_model(),
+            model=model,
             messages=[{"role": "user", "content": prompt}],
-            options=dict(_REWRITE_OPTIONS),
+            options={**_REWRITE_OPTIONS, "num_ctx": num_ctx_for(model)},
             think=False,
         )
         return _accepted_rewrite("coaching_rewrite", text, response)
@@ -584,12 +585,13 @@ def _check_semantic_identity_collapse(text: str) -> bool:
 
         # think=False at the top level (Ollama ignores it inside options):
         # thinking spent all 10 tokens, so the answer was always empty.
+        model = get_ember_auxiliary_model()
         response = aux_chat(
             tag="COACHING_FILTER", step="semantic check",
             timeout_s=AUX_CHECK_TIMEOUT_S,
-            model=get_ember_auxiliary_model(),
+            model=model,
             messages=[{"role": "user", "content": prompt}],
-            options={"temperature": 0, "num_predict": 10},
+            options={"temperature": 0, "num_predict": 10, "num_ctx": num_ctx_for(model)},
             think=False,
         )
         answer = response["message"]["content"].strip().upper()
@@ -622,12 +624,13 @@ def _rewrite_identity_collapse(text: str) -> tuple[str, str]:
 
         # think=False: thinking can spend the 500-token budget and leave an
         # empty rewrite.
+        model = get_ember_auxiliary_model()
         response = aux_chat(
             tag="COACHING_FILTER", step="identity rewrite",
             timeout_s=AUX_REWRITE_TIMEOUT_S,
-            model=get_ember_auxiliary_model(),
+            model=model,
             messages=[{"role": "user", "content": prompt}],
-            options=dict(_REWRITE_OPTIONS),
+            options={**_REWRITE_OPTIONS, "num_ctx": num_ctx_for(model)},
             think=False,
         )
         return _accepted_rewrite("identity_rewrite", text, response)

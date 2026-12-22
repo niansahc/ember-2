@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from src.llm.aux_client import AUX_VISION_TIMEOUT_S, aux_chat
+from src.llm.context_size import num_ctx_for
 
 logger = logging.getLogger("ember.vision")
 
@@ -149,6 +150,7 @@ class VisionService:
                 options={
                     "temperature": 0.3,
                     "num_predict": VISION_MAX_TOKENS,
+                    "num_ctx": num_ctx_for(self.model),
                 },
             )
             description = response.get("message", {}).get("content", "")

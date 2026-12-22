@@ -20,6 +20,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from starlette.routing import Mount
+from starlette.staticfiles import StaticFiles
 
 import src.api.main as main
 import src.api.openai_adapter as openai_adapter
@@ -29,6 +31,7 @@ import src.llm.vision_service as vision_service
 import src.memory.lodestone_service as lodestone_service
 import src.memory.project as project_mod
 import src.memory.session as session_mod
+import src.state.state_service as state_service_mod
 import src.state.timer_service as timer_service
 import src.tasks.task_handler as task_handler
 from src.context.conversation_buffer import ConversationBufferStore
@@ -86,7 +89,6 @@ def audit_entries(tmp_path, monkeypatch):
                  "/v1/projects/{project_id}/conversations", id="nested"),
     pytest.param("GET", f"/v1/no-such-route/{_ID}", _KEY, 200, "/{path:path}", id="ui-fallback"),
     pytest.param("POST", f"/no-such-route/{_ID}", _KEY, 405, "/{path:path}", id="unknown-post"),
-    pytest.param("GET", f"/assets/{_ID}.js", _KEY, 404, "/assets", id="static-file"),
     pytest.param("POST", "/v1/chat/completions", {}, 401, "/v1/chat/completions", id="chat-router"),
     pytest.param("POST", "/ingest/upload", {}, 401, "/ingest/upload", id="ingest-router"),
 ])
@@ -103,6 +105,17 @@ def test_audit_log_holds_the_route_pattern_not_the_path(
     assert _ID not in "".join(ember_lines)
     if status in (401, 403):
         assert any(pattern in m for m in ember_lines if m.startswith(("[AUTH]", "[ORIGIN]")))
+
+
+def test_static_file_request_logs_the_mount(
+    loopback_keyed_client, audit_entries, monkeypatch, tmp_path,
+):
+    """The app mounts /assets only when a UI build exists, so the test mounts
+    its own. Serving from a mount rewrites the request scope."""
+    mount = Mount("/assets", StaticFiles(directory=tmp_path))
+    monkeypatch.setattr(main.app.router, "routes", [mount, *main.app.router.routes])
+    assert loopback_keyed_client.get(f"/assets/{_ID}.js").status_code == 404
+    assert [e["path"] for e in audit_entries()] == ["/assets"]
 
 
 def test_every_route_with_a_parameter_logs_its_pattern(loopback_keyed_client, audit_entries):
@@ -436,7 +449,9 @@ def test_failed_swap_reason_carries_no_exception_text_and_no_path(
     monkeypatch.setattr(main, "_get_memory_store", accessor)
     with caplog.at_level(logging.INFO):
         response = swap()
-        with pytest.raises(config.VaultWriteBlocked):
+        # The class state_service holds: a config reload in another test
+        # leaves config.VaultWriteBlocked a different object.
+        with pytest.raises(state_service_mod.VaultWriteBlocked):
             StateService().write(StateService.make_record("open_loop", "Synthetic."))
     assert response.status_code == 500
     assert response.json()["detail"] == f"Vault swap not verified: {reason}"

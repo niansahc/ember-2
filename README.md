@@ -451,7 +451,7 @@ Ember-2 is hardened for single-user local deployment as of v0.8.3–v0.8.4.
 | Network access control | Tailscale ACL: `autogroup:member` only — no unauthenticated access |
 | Rate limiting | 60/min global default; 30/min chat; 10/min reflect/ingest (slowapi) |
 | Path traversal | Ingest endpoints validate `file_path` is inside `vault/imports/` |
-| Audit logging | JSON lines to `logs/audit/YYYY-MM-DD.log` (ts, method, path, ip, status, ms) |
+| Audit logging | JSON lines to `logs/audit/YYYY-MM-DD.log` (ts, method, route pattern, ip, status, ms) |
 | SearXNG | Bound to `127.0.0.1:8888` — not reachable from network |
 
 ## Key Setup

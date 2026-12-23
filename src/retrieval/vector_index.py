@@ -43,7 +43,7 @@ def clear_index_cache(index_path: str | None = None) -> None:
         key = str(index_path)
         if key in _index_cache:
             del _index_cache[key]
-            logger.info("[VECTOR_INDEX] Cache cleared for: %s", key)
+            logger.info("[VECTOR_INDEX] Cache cleared for: %s", Path(key).name)
     else:
         _index_cache.clear()
         logger.info("[VECTOR_INDEX] Full cache cleared")
@@ -90,7 +90,7 @@ class VectorIndex:
         A missing file is readable and empty.
         """
         if not index_path.exists():
-            logger.info("[VECTOR_INDEX] Missing index: %s", index_path)
+            logger.info("[VECTOR_INDEX] Missing index: %s", index_path.name)
             return [], True
 
         try:
@@ -99,7 +99,7 @@ class VectorIndex:
             if size_mb > self.max_index_size_mb:
                 logger.warning(
                     "[VECTOR_INDEX] Skipping oversized index: %s (%.2f MB > %d MB)",
-                    index_path, size_mb, self.max_index_size_mb,
+                    index_path.name, size_mb, self.max_index_size_mb,
                 )
                 return [], False
 
@@ -115,12 +115,12 @@ class VectorIndex:
                 return data, True
 
             if data is not None:
-                logger.warning("[VECTOR_INDEX] Invalid index format (expected list): %s", index_path)
+                logger.warning("[VECTOR_INDEX] Invalid index format (expected list): %s", index_path.name)
             return [], False
 
         except OSError as exc:
             # stat() on the index can still fail before the read is attempted.
-            logger.warning("[VECTOR_INDEX] Failed to load index %s: %s", index_path, type(exc).__name__)
+            logger.warning("[VECTOR_INDEX] Failed to load index %s: %s", index_path.name, type(exc).__name__)
             return [], False
 
     def _entries_for_update(self, index_path: Path, adding: int) -> list | None:

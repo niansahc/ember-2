@@ -117,7 +117,7 @@ def start_timer(
         },
     )
     svc.write(record)
-    logger.info("[TIMER] Started (id=%s)", record.metadata["timer_id"])
+    logger.info("[TIMER] Started")
     return record
 
 
@@ -197,7 +197,6 @@ def stop_most_recent_timer(
 
 def _write_stop(target: StateRecord, svc: StateService) -> StateRecord:
     """Write the stopped record for a running timer. Call under _timer_lock."""
-    timer_id = target.metadata["timer_id"]
     now = _next_timestamp()
     record = StateRecord(
         id=now,
@@ -213,7 +212,7 @@ def _write_stop(target: StateRecord, svc: StateService) -> StateRecord:
         },
     )
     svc.write(record)
-    logger.info("[TIMER] Stopped (id=%s)", timer_id)
+    logger.info("[TIMER] Stopped")
     return record
 
 

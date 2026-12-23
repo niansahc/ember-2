@@ -28,6 +28,7 @@ from src.llm.aux_client import AUX_LODESTONE_TIMEOUT_S, aux_chat
 from src.llm.context_size import num_ctx_for
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.routing import iter_route_contexts
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from slowapi import _rate_limit_exceeded_handler
@@ -89,7 +90,9 @@ def configure_app_logging() -> Path | None:
     single basicConfig call is a no-op when the root logger already has
     handlers, so re-running this does not stack duplicate handlers. httpx and
     httpcore log full request URLs at INFO (web search queries ride in the
-    URL), so they are held at WARNING. The file handler carries
+    URL), so they are held at WARNING. slowapi logs the request path, record
+    IDs included, at WARNING when a limit is hit, so it is held at ERROR; the
+    audit log still records the 429. The file handler carries
     ExceptionTextRedactor. Returns the log path, or None when the
     file cannot be opened (the API must still start).
     """
@@ -113,6 +116,7 @@ def configure_app_logging() -> Path | None:
     logging.basicConfig(level=logging.INFO, format=_APP_LOG_FORMAT, handlers=[handler])
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("slowapi").setLevel(logging.ERROR)
     return path
 
 
@@ -122,12 +126,12 @@ _AUDIT_LOG_DIR = Path(__file__).resolve().parents[2] / "logs" / "audit"
 _AUDIT_LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _write_audit_log(method: str, path: str, client_ip: str, status: int, ms: int,
+def _write_audit_log(method: str, route: str, client_ip: str, status: int, ms: int,
                      intent_class: str | None = None) -> None:
     record = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "method": method,
-        "path": path,
+        "path": route,
         "ip": client_ip,
         "status": status,
         "ms": ms,
@@ -246,6 +250,26 @@ def _scope_path(request: Request) -> str:
     return request.scope["path"]
 
 
+def _route_pattern(request: Request) -> str:
+    """The pattern of the route this request matches, for logs: a concrete
+    path can carry session and record IDs.
+
+    Matched here, not read from request.scope["route"]: a request a middleware
+    rejects never reaches the router. iter_route_contexts expands included
+    routers, which app.routes holds as one entry with no path.
+    """
+    partial = None
+    for route in iter_route_contexts(request.app.routes):
+        if not route.path:
+            continue
+        match, _ = route.matches(request.scope)
+        if match is Match.FULL:
+            return route.path
+        if match is Match.PARTIAL and partial is None:
+            partial = route.path
+    return partial or "(unmatched)"
+
+
 @app.middleware("http")
 async def api_key_auth(request: Request, call_next):
     """Default-deny API key gate (ultrareview #281).
@@ -273,7 +297,8 @@ async def api_key_auth(request: Request, call_next):
         provided_key = request.headers.get("X-API-Key", "")
 
     if not provided_key or not secrets.compare_digest(provided_key, expected_key):
-        logger.warning("[AUTH] Rejected request to %s - invalid or missing API key", path)
+        logger.warning("[AUTH] Rejected request to %s - invalid or missing API key",
+                       _route_pattern(request))
         return JSONResponse(status_code=401, content={"detail": "Invalid or missing API key"})
 
     return await call_next(request)
@@ -344,7 +369,7 @@ async def host_origin_guard(request: Request, call_next):
         else:
             reason = None
         if reason:
-            logger.warning("[ORIGIN] Rejected %s %s (%s)", request.method, _scope_path(request), reason)
+            logger.warning("[ORIGIN] Rejected %s %s (%s)", request.method, _route_pattern(request), reason)
             return JSONResponse(status_code=403, content={"detail": "Cross-site request rejected"})
 
     return await call_next(request)
@@ -355,13 +380,15 @@ async def audit_log(request: Request, call_next):
     path = _scope_path(request)
     if path == "/":
         return await call_next(request)
+    # Before the call: serving a mounted file rewrites the scope this matches.
+    route = _route_pattern(request)
     start = time.perf_counter()
     response = await call_next(request)
     ms = int((time.perf_counter() - start) * 1000)
     intent_class = getattr(request.state, "intent_class", None)
     _write_audit_log(
         method=request.method,
-        path=path,
+        route=route,
         client_ip=request.client.host,
         status=response.status_code,
         ms=ms,
@@ -598,7 +625,7 @@ def _cascade_soft_delete(session_id: str) -> None:
                 continue
 
     if total:
-        logger.info("[CASCADE_DELETE] Soft-deleted %d derived records for session %s", total, session_id)
+        logger.info("[CASCADE_DELETE] Soft-deleted %d derived records", total)
 
 
 @app.delete("/v1/conversations/{session_id}")
@@ -895,10 +922,7 @@ def delete_task_endpoint(task_id: str):
         metadata={**existing.metadata, "previous_status": existing.status},
     )
     task_service.write(cancelled)
-    # Timestamp only: the filename carries a slug of the task title.
-    logging.getLogger("ember.tasks").info(
-        "[TASK] Cancel record written, timestamp from next_timestamp(): %s", new_timestamp,
-    )
+    logging.getLogger("ember.tasks").info("[TASK] Cancel record written")
     return {"status": "cancelled", "id": task_id}
 
 
@@ -1485,9 +1509,7 @@ def _verify_active_vault(expected_root: Path) -> str | None:
 
     active = get_private_vault_path()
     if active != expected_root:
-        return (
-            f"active vault path is {active}, expected {expected_root}"
-        )
+        return "active vault is not the requested one"
 
     accessors = (
         ("memory store", _get_memory_store),
@@ -1498,14 +1520,11 @@ def _verify_active_vault(expected_root: Path) -> str | None:
         try:
             store = accessor()
         except Exception as exc:
-            return f"{name} failed to resolve: {exc}"
+            return f"{name} failed to resolve: {type(exc).__name__}"
         if store is None:
             continue
         if not store.db_path.is_relative_to(expected_root):
-            return (
-                f"{name} resolved to {store.db_path}, "
-                f"which is outside {expected_root}"
-            )
+            return f"{name} resolved outside the requested vault"
 
     return None
 
@@ -1616,7 +1635,7 @@ def vault_swap_endpoint(body: VaultSwapRequest):
         _fail(prior, reason)
 
     allow_vault_writes()
-    logger.info("[VAULT_SWAP] verified vault %s at %s", label, resolved)
+    logger.info("[VAULT_SWAP] verified vault %s", label)
 
     return {
         "active_vault": str(resolved),

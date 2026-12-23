@@ -283,21 +283,19 @@ class ConversationBufferStore:
     def get(self, vault_path, session_id: str) -> ConversationBuffer:
         """Return the buffer for this conversation, creating it if needed."""
         key = (vault_key(vault_path), session_id)
-        evicted: list[str] = []
+        evicted = False
         with self._lock:
             buf = self._buffers.get(key)
             if buf is None:
                 buf = ConversationBuffer(session_id=session_id)
                 self._buffers[key] = buf
                 while len(self._buffers) > self._max_buffers:
-                    evicted.append(self._buffers.popitem(last=False)[0][1])
+                    self._buffers.popitem(last=False)
+                    evicted = True
             else:
                 self._buffers.move_to_end(key)
-        for evicted_session in evicted:
-            logger.info(
-                "[BUFFER] Evicted least recently used buffer session=%s",
-                evicted_session,
-            )
+        if evicted:
+            logger.info("[BUFFER] Evicted least recently used buffer")
         return buf
 
     def find(self, vault_path, session_id: str) -> ConversationBuffer | None:

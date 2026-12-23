@@ -550,8 +550,7 @@ def _resolve_unsent_pending(pending_id: str) -> None:
     Non-fatal: the reply write error is the one the caller raises."""
     try:
         state_service.resolve_record(pending_id, resolution="reply_not_stored")
-        logger.info("[ASK_FIRST] Resolved pending %s: its reply was not stored",
-                    pending_id)
+        logger.info("[ASK_FIRST] Resolved pending: its reply was not stored")
     except Exception as exc:  # noqa: BLE001
         logger.warning("[ASK_FIRST] Unsent pending not resolved (non-fatal): %s",
                        type(exc).__name__)
@@ -566,7 +565,7 @@ def _resolve_original_pending(pending, reason: str = "user_response") -> None:
     creating an infinite confirmation loop.
     """
     if state_service.resolve_record(pending.id, resolution=reason):
-        logger.info("[CONFIRM] Resolved original pending %s append-only", pending.id)
+        logger.info("[CONFIRM] Resolved original pending append-only")
 
 
 # --- Ask-first reply interpretation (deterministic, no LLM call) ---
@@ -712,6 +711,16 @@ _SUPERSEDED_LOGS = {
 }
 
 
+# POST /write-state accepts a pending_confirmation with any metadata, so a
+# value read back from one is logged only when it is one the code itself writes.
+_LOGGED_ACTIONS = ("web_search",)
+_LOGGED_OFFERS = ("ask_first", "repeat_search")  # CodeOffer.kind
+
+
+def _known_or_other(value, known: tuple[str, ...]) -> str:
+    return value if value in known else "other"
+
+
 def _confirmation_result(
     action: str, query: str, user_message: str, superseded_by: str | None = None,
 ) -> dict:
@@ -724,20 +733,21 @@ def _confirmation_result(
     reading the reply.
     """
     follow_up = ""
+    action_label = _known_or_other(action, _LOGGED_ACTIONS)
     if superseded_by is not None:
         verdict = "superseded"
-        logger.info(_SUPERSEDED_LOGS[superseded_by], action)
+        logger.info(_SUPERSEDED_LOGS[superseded_by], action_label)
     else:
         verdict, follow_up = _confirmation_grammar(user_message)
     if verdict == "confirmed":
         logger.info("[CONFIRM] User confirmed pending %s action (follow-up %d chars)",
-                    action, len(follow_up))
+                    action_label, len(follow_up))
     elif verdict == "declined":
         logger.info("[CONFIRM] User declined pending %s action (%d chars)",
-                    action, len(user_message))
+                    action_label, len(user_message))
     elif verdict == "unmatched":
         logger.info("[CONFIRM] Unmatched response (treating as decline) for pending "
-                    "%s action (%d chars)", action, len(user_message))
+                    "%s action (%d chars)", action_label, len(user_message))
     return {"confirmed": verdict == "confirmed", "action": action, "query": query,
             "follow_up": follow_up}
 
@@ -1076,11 +1086,10 @@ def _write_pending_record(
             if em.get("session_id") != session_id:
                 continue
             if only_if_session_free:
-                logger.info("[ASK_FIRST] Not written: session %s holds an active "
-                            "pending", session_id)
+                logger.info("[ASK_FIRST] Not written: the session holds an active pending")
                 return None
             if em.get("query") == query:
-                logger.info("[ASK_FIRST] Duplicate suppressed for session %s", session_id)
+                logger.info("[ASK_FIRST] Duplicate suppressed for this session")
                 return None
 
         record = state_service.make_record(
@@ -1097,7 +1106,8 @@ def _write_pending_record(
         )
         state_service.write(record)
     logger.info("[ASK_FIRST] Wrote pending_confirmation offer=%s (%d chars)",
-                offer_kind or "-", len(offer_sentence))
+                _known_or_other(offer_kind, _LOGGED_OFFERS) if offer_kind else "-",
+                len(offer_sentence))
     return record.id
 
 
@@ -1344,7 +1354,7 @@ def _extract_session_id(request: Request) -> str:
     session_id = request.headers.get("X-Session-ID", "").strip()
     if not session_id:
         session_id = f"sess_{uuid.uuid4().hex[:16]}"
-        logger.info("[SESSION] No X-Session-ID header - generated %s", session_id)
+        logger.info("[SESSION] No X-Session-ID header - generated one")
     return session_id
 
 
@@ -2519,7 +2529,6 @@ def _complete_exchange(
         from src.llm.vision_service import _log_vision
         _log_vision(
             "vision_triggered",
-            session_id=session_id,
             image_count=len(image_data),
         )
         try:
@@ -2532,7 +2541,6 @@ def _complete_exchange(
         from src.llm.vision_service import _log_vision
         _log_vision(
             "vision_disabled",
-            session_id=session_id,
             image_count=len(image_data),
         )
         logger.info("[VISION] Preprocessing skipped - vision_enabled=False")

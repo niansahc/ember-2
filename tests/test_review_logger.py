@@ -14,8 +14,8 @@ regression test is meaningful.
 
 from __future__ import annotations
 
-import hashlib
 import json
+import re
 
 import pytest
 
@@ -107,7 +107,7 @@ class TestNoVerbatimText:
         assert "suggested_changes" not in data.get("critique", {})
 
 
-class TestLengthsAndHashes:
+class TestLengths:
     def test_lengths_are_correct(self, logger):
         path = logger.log(_packet(), DRAFT_RESPONSE, _trigger(), _review(None))
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -115,26 +115,6 @@ class TestLengthsAndHashes:
         assert data["draft_response_length"] == len(DRAFT_RESPONSE)
         # outcome defaults to "revise" with reviewed_text=FINAL_RESPONSE
         assert data["final_response_length"] == len(FINAL_RESPONSE)
-
-    def test_hashes_are_correct_sha256(self, logger):
-        path = logger.log(_packet(), DRAFT_RESPONSE, _trigger(), _review(None))
-        data = json.loads(path.read_text(encoding="utf-8"))
-        assert data["user_message_sha256"] == hashlib.sha256(
-            USER_MESSAGE.encode("utf-8")
-        ).hexdigest()
-        assert data["draft_response_sha256"] == hashlib.sha256(
-            DRAFT_RESPONSE.encode("utf-8")
-        ).hexdigest()
-
-    def test_identical_text_produces_identical_hash(self, logger):
-        """The point of the hash: exact-repeat detection across entries
-        without ever storing or re-reading the content (repetition-loop
-        diagnosis, docs/KNOWN_ISSUES.md B-LOOP-001)."""
-        p1 = logger.log(_packet(), DRAFT_RESPONSE, _trigger(), _review(None))
-        p2 = logger.log(_packet(), DRAFT_RESPONSE, _trigger(), _review(None))
-        d1 = json.loads(p1.read_text(encoding="utf-8"))
-        d2 = json.loads(p2.read_text(encoding="utf-8"))
-        assert d1["draft_response_sha256"] == d2["draft_response_sha256"]
 
 
 class TestCritiquePayload:
@@ -157,19 +137,14 @@ class TestCritiquePayload:
         assert data["critique"]["issue_count"] == 3
 
 
-class TestSessionId:
-    def test_session_id_written_when_provided(self, logger):
-        path = logger.log(
-            _packet(), DRAFT_RESPONSE, _trigger(), _review(None),
-            session_id="sess_test_001",
-        )
-        data = json.loads(path.read_text(encoding="utf-8"))
-        assert data["session_id"] == "sess_test_001"
-
-    def test_session_id_none_when_not_provided(self, logger):
+class TestNoIdentifiers:
+    def test_entry_has_no_session_id_and_no_hashes(self, logger):
         path = logger.log(_packet(), DRAFT_RESPONSE, _trigger(), _review(None))
-        data = json.loads(path.read_text(encoding="utf-8"))
-        assert data["session_id"] is None
+        content = path.read_text(encoding="utf-8")
+        data = json.loads(content)
+        assert "session_id" not in data
+        assert not re.search(r"sha256|[0-9a-f]{64}", content)
+        assert "user_message_length" in data  # control: the entry was written
 
 
 class TestUnchangedSections:

@@ -231,7 +231,7 @@ def update(record_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
         storage.create_json(file_path, updated_record)
 
         logger.info(
-            "[LODESTONE] Updated record %s (append-only, version %d, file %s)",
-            record_id, updated_record["version"], new_timestamp,
+            "[LODESTONE] Updated record (append-only, version %d)",
+            updated_record["version"],
         )
         return updated_record

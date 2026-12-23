@@ -184,10 +184,8 @@ def test_write_to_a_taken_name_raises_and_keeps_the_existing_record(
 
     assert target.read_bytes() == original
     assert sorted((vault / "memory" / subdir).glob("*.json")) == files_before
-    assert any(
-        "Filename collision" in r.getMessage() and f"{subdir}/{FIXED_TS}.json" in r.getMessage()
-        for r in caplog.records
-    )
+    assert f"[VAULT] Filename collision, record not written: {subdir}" in caplog.messages
+    assert FIXED_TS not in "".join(caplog.messages)
 
 
 # ---------------------------------------------------------------------------

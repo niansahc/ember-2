@@ -69,7 +69,7 @@ def _read_all_session_records() -> list[dict]:
         try:
             records.append(storage.read_json(f))
         except (json.JSONDecodeError, OSError) as e:
-            logger.warning("Skipping corrupt session file %s: %s", f, type(e).__name__)
+            logger.warning("Skipping corrupt session file: %s", type(e).__name__)
     return records
 
 
@@ -244,7 +244,7 @@ def create_session(session_id: str, title: str, *, test: bool = False) -> Path:
     }
     file_path = _session_dir() / f"{record['id']}.json"
     storage.create_json(file_path, record)
-    logger.info("Created session %s", session_id)
+    logger.info("Created session")
     return file_path
 
 
@@ -302,8 +302,8 @@ def update_session(
         file_path = _session_dir() / f"{record['id']}.json"
         storage.create_json(file_path, record)
         logger.info(
-            "Updated session %s: title_changed=%s project_id=%s version=%d",
-            session_id, title is not None, new_project_id, new_meta["version"],
+            "Updated session: title_changed=%s has_project=%s version=%d",
+            title is not None, new_project_id is not None, new_meta["version"],
         )
         return file_path
 
@@ -349,7 +349,7 @@ def delete_session(session_id: str, *, source: str = "api") -> Optional[Path]:
         file_path = _session_dir() / f"{record['id']}.json"
         storage.create_json(file_path, record)
         logger.info(
-            "Soft-deleted session %s (version %d, source %s)",
-            session_id, record["metadata"]["version"], source,
+            "Soft-deleted session (version %d, source %s)",
+            record["metadata"]["version"], source,
         )
         return file_path

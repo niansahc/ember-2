@@ -87,6 +87,8 @@ from src.tiering.source_bound import bound_tier
 
 logger = logging.getLogger("ember.tiering")
 
+_LOG_DIR = Path(__file__).resolve().parents[2] / "logs" / "tiering"
+
 
 def _recency_score(
     last_retrieved_at: str | None,
@@ -371,7 +373,7 @@ class TieringService:
             )
 
         # Log transitions
-        self._log_transitions(transitions, vault)
+        self._log_transitions(transitions)
 
         return transitions
 
@@ -397,16 +399,10 @@ class TieringService:
                 conn.close()
         return tier_index
 
-    def _log_transitions(self, transitions: dict, vault: Path) -> None:
+    def _log_transitions(self, transitions: dict) -> None:
         """Write transition counts to logs/tiering/YYYY-MM-DD.log."""
-        log_dir = vault.parent / "logs" / "tiering"
-
-        # If vault parent doesn't contain logs, use repo logs dir
-        repo_log_dir = Path(__file__).resolve().parents[2] / "logs" / "tiering"
-        log_dir = repo_log_dir
-
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_file = log_dir / f"{datetime.now().strftime('%Y-%m-%d')}.log"
+        _LOG_DIR.mkdir(parents=True, exist_ok=True)
+        log_file = _LOG_DIR / f"{datetime.now().strftime('%Y-%m-%d')}.log"
 
         entry = {
             "timestamp": datetime.now().isoformat(),

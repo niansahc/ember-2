@@ -238,8 +238,8 @@ def store_pending_offer(session_id: str, task_title: str) -> None:
         offers = _pending_offers.setdefault(session_id, [])
         offers.append(task_title)
         total = len(offers)
-    logger.info("[TASK_HANDLER] Stored pending offer for session %s: %d chars (total: %d)",
-                session_id, len(task_title), total)
+    logger.info("[TASK_HANDLER] Stored pending offer: %d chars (total: %d)",
+                len(task_title), total)
 
 
 def check_pending_confirmation(

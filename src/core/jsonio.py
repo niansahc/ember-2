@@ -10,8 +10,8 @@ Canonical and derived vault JSON reads/writes route through these so that:
     a half-written file.
 
 Read policy (safe_read_json):
-  - On JSONDecodeError/OSError the failure is always logged (path + exception
-    type only, never file content -- vault privacy rule).
+  - On JSONDecodeError/OSError the failure is always logged (record type +
+    exception type, never the path or file content -- vault privacy rule).
   - If `default` is omitted, JsonIoError is raised so the caller surfaces the
     failure (e.g. a corrupt import must not look like a successful empty import).
   - If `default` is supplied, it is returned (e.g. preferences/config fall back;
@@ -56,12 +56,18 @@ class JsonIoError(Exception):
     supply a fallback default."""
 
 
+def _log_label(p: Path) -> str:
+    """What a log line may say about a file: its memory type folder, else
+    "other". A record's file name is its ID, which is vault content."""
+    return p.parent.name if p.parent.parent.name == "memory" else "other"
+
+
 def safe_read_json(path: str | os.PathLike, *, default: Any = _RAISE) -> Any:
     """Read and parse a JSON file.
 
     On success returns the parsed object. On JSONDecodeError or OSError, logs
-    the failure (path + exception type, never content) and either raises
-    JsonIoError (when `default` is omitted) or returns `default`.
+    the failure (record type + exception type, never the path or content) and
+    either raises JsonIoError (when `default` is omitted) or returns `default`.
     """
     p = Path(path)
     try:
@@ -74,7 +80,7 @@ def safe_read_json(path: str | os.PathLike, *, default: Any = _RAISE) -> Any:
             raise JsonIoError(f"missing JSON file: {p}") from exc
         return default
     except (json.JSONDecodeError, OSError) as exc:
-        logger.warning("[JSONIO] read failed: %s (%s)", p, type(exc).__name__)
+        logger.warning("[JSONIO] read failed: %s (%s)", _log_label(p), type(exc).__name__)
         if default is _RAISE:
             raise JsonIoError(
                 f"failed to read JSON: {p} ({type(exc).__name__})"
@@ -83,7 +89,7 @@ def safe_read_json(path: str | os.PathLike, *, default: Any = _RAISE) -> Any:
 
 
 def _write_failed(p: Path, exc: OSError) -> JsonIoError:
-    logger.warning("[JSONIO] write failed: %s (%s)", p, type(exc).__name__)
+    logger.warning("[JSONIO] write failed: %s (%s)", _log_label(p), type(exc).__name__)
     return JsonIoError(f"failed to write JSON: {p} ({type(exc).__name__})")
 
 

@@ -70,11 +70,11 @@ _LOG_DIR = Path(__file__).resolve().parents[2] / "logs" / "vision"
 
 
 # The only fields a vision log line may carry. The description is model
-# output about the user's image and an exception message can embed it, so
-# anything outside this set is dropped rather than written.
+# output about the user's image, an exception message can embed it, and a
+# session ID is vault content, so anything outside this set is dropped rather
+# than written.
 _VISION_LOG_FIELDS = frozenset({
-    "session_id", "model", "image_count", "num_predict",
-    "description_chars", "exception_type",
+    "model", "image_count", "num_predict", "description_chars", "exception_type",
 })
 
 

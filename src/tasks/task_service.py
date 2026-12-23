@@ -180,11 +180,8 @@ class TaskService:
         try:
             safe_create_json(file_path, data)
         except RecordExistsError:
-            # Timestamp only: the filename carries a slug of the task title.
-            logger.error(
-                "[TASK_SERVICE] Filename collision, record not written: %s",
-                record.timestamp,
-            )
+            # No filename: it carries the record timestamp and a title slug.
+            logger.error("[TASK_SERVICE] Filename collision, record not written")
             raise
 
         return file_path

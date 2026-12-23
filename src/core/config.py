@@ -186,9 +186,7 @@ def spawn_vault_bound_thread(target, args=(), vault=None, name=None) -> threadin
                 if resolve_vault_path(_vault_path_override) != resolve_vault_path(bound):
                     logger.warning(
                         "[VAULT_BIND] vault swapped mid-flight; holding deferred "
-                        "write to its queue-time vault %s (active is now %s)",
-                        bound,
-                        _vault_path_override,
+                        "write to its queue-time vault",
                     )
             target(*args)
 

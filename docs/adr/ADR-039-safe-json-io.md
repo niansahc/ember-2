@@ -68,3 +68,7 @@ Each writer picks its own name from a per-process `UniqueTimestampSource`, so a 
 - `docs/KNOWN_ISSUES.md` -- B-IO-001 (deferred unguarded sites).
 - `src/memory/storage.py`, `src/memory/read_memory.py`, `src/memory/search_memory.py`, `src/core/preferences.py`, `src/core/config.py`, `src/tasks/task_service.py`, `src/memory/lodestone_service.py`, `src/memory/write_memory.py`, `src/memory/session.py`, `src/memory/project.py`, `src/ingest/importers/chatgpt.py`, `src/ingest/importers/gdrive_sync.py` -- routed call sites.
 - CLAUDE.md -- append-only memory, rebuildable derived artifacts, and vault privacy rules.
+
+## Amendment (2026-12-22, no paths or IDs in log lines)
+
+A record's file name and timestamp are its ID, which is vault content, so the log descriptions above no longer hold. Read, write and collision log lines name at most the record type (the folder under `memory/`, else "other") and the exception type, never a path, file name or timestamp. The exceptions raised to the caller still carry the path.

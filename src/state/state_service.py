@@ -213,8 +213,7 @@ class StateService:
             raise VaultWriteBlocked(reason)
 
         state_dir = self._get_state_dir()
-        filename = self._filename_for(record)
-        file_path = state_dir / filename
+        file_path = state_dir / self._filename_for(record)
 
         data = self._record_to_dict(record)
 
@@ -223,7 +222,7 @@ class StateService:
         try:
             safe_create_json(file_path, data)
         except RecordExistsError:
-            logger.error("[STATE_SERVICE] Filename collision, record not written: %s", filename)
+            logger.error("[STATE_SERVICE] Filename collision, record not written: %s", record.type)
             raise
 
         return file_path
@@ -398,8 +397,8 @@ class StateService:
         )
         self.write(tombstone)
         logger.info(
-            "[STATE] resolve_record: appended tombstone for %s (type=%s resolution=%s)",
-            record_id, target.type, resolution,
+            "[STATE] resolve_record: appended tombstone (type=%s resolution=%s)",
+            target.type, resolution,
         )
         return True
 

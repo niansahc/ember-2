@@ -168,6 +168,37 @@ from src.context.render_window import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+class RealLogWrites:
+    """Files this process opened for writing, renamed or removed under `root`,
+    the repo's logs/ folder. An audit hook sees the attempt itself. Comparing
+    the folder before and after a run would also count a live API, which
+    writes to the same files. Child processes are not covered."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.paths: list[str] = []
+
+    def _record(self, path) -> None:
+        if isinstance(path, (str, os.PathLike)):
+            full = os.path.normcase(os.path.abspath(os.fspath(path)))
+            if full.startswith(os.path.normcase(str(self.root)) + os.sep):
+                self.paths.append(full)
+
+    def hook(self, event: str, args: tuple) -> None:
+        if event == "open":
+            if isinstance(args[2], int) and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+                self._record(args[0])
+        elif event in ("sqlite3.connect", "os.remove"):
+            self._record(args[0])
+        elif event == "os.rename":
+            self._record(args[0])
+            self._record(args[1])
+
+
+real_log_writes = RealLogWrites(REPO_ROOT / "logs")
+sys.addaudithook(real_log_writes.hook)
+
+
 def run_fresh_python(
     args: list[str], vault: Path, env: dict[str, str] | None = None, timeout: int = 300,
 ) -> subprocess.CompletedProcess:
@@ -386,6 +417,54 @@ def import_app_graph_before_any_patch(isolate_to_test_vault):
 
     for module_name in _RESOLVER_BINDING_MODULES:
         importlib.import_module(module_name)
+
+
+_LOG_DIR_MODULES = (
+    "src.llm.coaching_filter",
+    "src.llm.vision_service",
+    "src.safety.deviation_detector",
+    "src.safety.grounding_check",
+    "src.safety.self_narrative_check",
+    "src.tiering.tiering_service",
+)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def redirect_log_folders(import_app_graph_before_any_patch, tmp_path_factory):
+    """Point every logs/ folder src writes to at a temp folder.
+
+    Session scope, so a background thread that outlives its test still writes
+    to the temp folder. A test that checks a log patches its own folder on top.
+    """
+    import importlib
+
+    import src.api.main as main
+    import src.api.openai_adapter as openai_adapter
+    from src.safety.review_logger import SafetyReviewLogger
+
+    root = tmp_path_factory.mktemp("logs")
+    reviews = root / "safety_reviews"
+    with pytest.MonkeyPatch.context() as mp:
+        for module_name in _LOG_DIR_MODULES:
+            module = importlib.import_module(module_name)
+            folder = root / module._LOG_DIR.name
+            folder.mkdir(exist_ok=True)
+            mp.setattr(module, "_LOG_DIR", folder)
+        (root / "audit").mkdir()
+        mp.setattr(main, "_AUDIT_LOG_DIR", root / "audit")
+        mp.setattr(SafetyReviewLogger, "_default_log_dir", staticmethod(lambda: reviews))
+        # Built when the adapter module was imported, with the real folder.
+        mp.setattr(openai_adapter.llm_adapter.review_logger, "log_dir", reviews)
+        yield root
+
+
+@pytest.fixture(autouse=True)
+def fail_on_real_log_write():
+    """Fail a test that writes a file under the repo's logs/ folder. A new log
+    writer needs an entry in redirect_log_folders."""
+    real_log_writes.paths.clear()
+    yield
+    assert real_log_writes.paths == []
 
 
 def clear_adapter_process_stores() -> None:

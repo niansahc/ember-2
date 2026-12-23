@@ -2322,7 +2322,7 @@ Ember's local-first architecture provides a natural baseline: data never leaves 
 | Resource exhaustion / vault flooding | **Mitigated** | Rate limiting via slowapi: 60/min global, 30/min LLM, 10/min reflect/ingest |
 | Path traversal via ingest endpoints | **Mitigated** | `_validate_import_path()` restricts to `vault/imports/` only |
 | Prompt injection via ingested content | Residual | Ingestion filters reduce risk; no full mitigation at this phase |
-| Log data exposure | Residual | Safety review logs and audit logs contain message content; protected by BitLocker |
+| Log data exposure | Residual | Safety review and audit logs hold metadata only (route patterns, client IP, text lengths, trigger names, outcomes), no message text and no session or record IDs. Lines gated behind a debug flag can hold message text when it is on; protected by BitLocker |
 | SearXNG exposure on LAN | **Mitigated** | SearXNG bound to `127.0.0.1:8888` only |
 | Tailscale guest device access | **Mitigated** | ACL restricts to `autogroup:member` (account owner's devices only) |
 

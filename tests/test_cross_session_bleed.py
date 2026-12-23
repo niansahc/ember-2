@@ -142,7 +142,7 @@ class TestPromptHistoryIsSessionScoped:
 
     def test_buffer_turn_log_reports_per_session_turn_counts(self, tmp_path, caplog):
         """Runtime confirmation line (Bug Fix Standard 6): each prompt build
-        logs the vault folder and that session's own turn count, not its id."""
+        logs that session's own turn count, not its id or the vault folder."""
         adapter, _snaps = _capturing_adapter(["r1", "r2", "r3"])
         vault = tmp_path / "vault_one"
 
@@ -156,10 +156,11 @@ class TestPromptHistoryIsSessionScoped:
             if r.getMessage().startswith("[BUFFER] turn ")
         ]
         assert lines == [
-            "[BUFFER] turn vault=vault_one turns=0",
-            "[BUFFER] turn vault=vault_one turns=0",
-            "[BUFFER] turn vault=vault_one turns=1",
+            "[BUFFER] turn turns=0",
+            "[BUFFER] turn turns=0",
+            "[BUFFER] turn turns=1",
         ]
+        assert "vault_one" not in caplog.text
         # No turn text in the log line.
         assert all("r1" not in line and "a1" not in line for line in lines)
 

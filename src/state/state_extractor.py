@@ -209,9 +209,8 @@ class StateExtractor:
 
             # Validate category
             if state_type not in EXTRACTABLE_CATEGORIES:
-                logger.warning(
-                    "[STATE_EXTRACT] Skipping invalid type '%s'", state_type
-                )
+                # The value is unchecked model output, so it is not logged.
+                logger.warning("[STATE_EXTRACT] Skipping invalid type")
                 continue
 
             # Skip low confidence
@@ -252,7 +251,8 @@ class StateExtractor:
             records.append(record)
             logger.info(
                 "[STATE_EXTRACT] Found: %s (confidence: %s)",
-                state_type, confidence,
+                state_type,
+                confidence if confidence in ("high", "medium", "low") else "other",
             )
 
         if records:

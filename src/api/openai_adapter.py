@@ -711,6 +711,16 @@ _SUPERSEDED_LOGS = {
 }
 
 
+# POST /write-state accepts a pending_confirmation with any metadata, so a
+# value read back from one is logged only when it is one the code itself writes.
+_LOGGED_ACTIONS = ("web_search",)
+_LOGGED_OFFERS = ("ask_first", "repeat_search")  # CodeOffer.kind
+
+
+def _known_or_other(value, known: tuple[str, ...]) -> str:
+    return value if value in known else "other"
+
+
 def _confirmation_result(
     action: str, query: str, user_message: str, superseded_by: str | None = None,
 ) -> dict:
@@ -723,20 +733,21 @@ def _confirmation_result(
     reading the reply.
     """
     follow_up = ""
+    action_label = _known_or_other(action, _LOGGED_ACTIONS)
     if superseded_by is not None:
         verdict = "superseded"
-        logger.info(_SUPERSEDED_LOGS[superseded_by], action)
+        logger.info(_SUPERSEDED_LOGS[superseded_by], action_label)
     else:
         verdict, follow_up = _confirmation_grammar(user_message)
     if verdict == "confirmed":
         logger.info("[CONFIRM] User confirmed pending %s action (follow-up %d chars)",
-                    action, len(follow_up))
+                    action_label, len(follow_up))
     elif verdict == "declined":
         logger.info("[CONFIRM] User declined pending %s action (%d chars)",
-                    action, len(user_message))
+                    action_label, len(user_message))
     elif verdict == "unmatched":
         logger.info("[CONFIRM] Unmatched response (treating as decline) for pending "
-                    "%s action (%d chars)", action, len(user_message))
+                    "%s action (%d chars)", action_label, len(user_message))
     return {"confirmed": verdict == "confirmed", "action": action, "query": query,
             "follow_up": follow_up}
 
@@ -1095,7 +1106,8 @@ def _write_pending_record(
         )
         state_service.write(record)
     logger.info("[ASK_FIRST] Wrote pending_confirmation offer=%s (%d chars)",
-                offer_kind or "-", len(offer_sentence))
+                _known_or_other(offer_kind, _LOGGED_OFFERS) if offer_kind else "-",
+                len(offer_sentence))
     return record.id
 
 

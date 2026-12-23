@@ -36,6 +36,7 @@ import src.memory.session as session_mod
 import src.state.state_service as state_service_mod
 import src.state.timer_service as timer_service
 import src.tasks.task_handler as task_handler
+from src.api.limiter import limiter
 from src.context.conversation_buffer import ConversationBufferStore
 from src.core.config import vault_binding
 from src.core.jsonio import RecordExistsError
@@ -44,7 +45,7 @@ from src.retrieval.vector_index import VectorIndex, clear_index_cache
 from src.state.state_extractor import StateExtractor
 from src.state.state_service import StateService
 from src.tasks.task_service import TaskService
-from tests.conftest import UI_FIXTURE_API_KEY, PinnedSource
+from tests.conftest import REPO_ROOT, UI_FIXTURE_API_KEY, PinnedSource, real_log_writes
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
 _ID = "SENTINEL_ID"
@@ -139,6 +140,36 @@ def test_every_route_with_a_parameter_logs_its_pattern(loopback_keyed_client, au
         assert loopback_keyed_client.request(method, path).status_code == 401
     assert ("DELETE", "/v1/conversations/{session_id}") in routes
     assert [(e["method"], e["path"]) for e in audit_entries()] == routes
+
+
+@pytest.fixture
+def rate_limited_client(loopback_keyed_client):
+    """conftest turns the shared limiter off; on here, with an empty bucket."""
+    limiter.reset()
+    limiter.enabled = True
+    yield loopback_keyed_client
+    limiter.enabled = False
+    limiter.reset()
+
+
+@pytest.mark.parametrize("slowapi_level, id_logged", [
+    pytest.param(None, False, id="as-configured"),
+    pytest.param(logging.WARNING, True, id="control-held-at-warning"),
+])
+def test_rate_limited_request_keeps_its_path_out_of_the_app_log(
+    rate_limited_client, audit_entries, caplog, slowapi_level, id_logged,
+):
+    caplog.set_level(logging.INFO)
+    if slowapi_level is not None:
+        caplog.set_level(slowapi_level, logger="slowapi")
+    # The limit is 60 in a clock minute; 121 requests cross it even when the
+    # minute turns over partway.
+    statuses = []
+    while 429 not in statuses and len(statuses) < 121:
+        statuses.append(rate_limited_client.get(f"/v1/conversations/{_ID}", headers=_KEY).status_code)
+    assert statuses[-1] == 429
+    assert (_ID in caplog.text) == id_logged
+    assert audit_entries()[-1]["status"] == 429
 
 
 # ---------------------------------------------------------------------------
@@ -290,13 +321,46 @@ def _state_found(vault, monkeypatch):
     assert [r.timestamp for r in records] == [_ID]
 
 
+def _parse_one(**fields):
+    extraction = {"type": "open_loop", "text": "finish the synthetic report draft", **fields}
+    return StateExtractor.__new__(StateExtractor)._parse_response(
+        json.dumps({"extractions": [extraction]}))
+
+
+def _state_invalid_type(vault, monkeypatch):
+    assert _parse_one(type="SENTINEL_TYPE", confidence="high") == []
+
+
+def _state_unknown_confidence(vault, monkeypatch):
+    [record] = _parse_one(confidence="SENTINEL_CONFIDENCE")
+    assert record.metadata["confidence"] == "SENTINEL_CONFIDENCE"  # the record keeps it
+
+
+def _offer_reply(message, **kwargs):
+    """Answer a pending whose metadata was written by an API caller."""
+    def run(vault, monkeypatch):
+        _pending(vault, monkeypatch, session_id="sess_test_001", query="q", action="SENTINEL_ACTION")
+        result = openai_adapter._check_pending_confirmation("sess_test_001", message, **kwargs)
+        assert result["action"] == "SENTINEL_ACTION"  # the turn still sees it
+    return run
+
+
+def _offer_written(vault, monkeypatch):
+    monkeypatch.setattr(openai_adapter, "state_service", StateService(vault_path=vault))
+    assert openai_adapter._write_pending_record(
+        "Offer.", "q", "sess_test_001", offer_kind="SENTINEL_OFFER")
+
+
 def _timer_started(vault, monkeypatch):
     monkeypatch.setattr(timer_service, "_new_timer_id", lambda: _ID)
+    monkeypatch.setattr(timer_service, "_next_timestamp", PinnedSource(_ID, f"{_ID}-2").next)
     return timer_service.start_timer("synthetic", _ID, service=StateService(vault_path=vault))
 
 
 def _timer_stopped(vault, monkeypatch):
-    timer_service._write_stop(_timer_started(vault, monkeypatch), StateService(vault_path=vault))
+    started = _timer_started(vault, monkeypatch)
+    stopped = timer_service._write_stop(started, StateService(vault_path=vault))
+    assert started.id == _ID and stopped.timestamp == f"{_ID}-2"
 
 
 def _task_offer(vault, monkeypatch):
@@ -315,10 +379,11 @@ def _task_collision(vault, monkeypatch):
 def _task_cancelled(vault, monkeypatch):
     service = TaskService(vault_path=vault)
     monkeypatch.setattr(main, "task_service", service)
+    monkeypatch.setattr("src.tasks.task_service.next_timestamp", PinnedSource(_ID, f"{_ID}-2").next)
     record = TaskService.make_record(title="Synthetic", status="active", source="test", text="x")
+    assert record.id == _ID
     service.write(record)
-    monkeypatch.setattr("src.tasks.task_service.next_timestamp", lambda: _ID)
-    assert main.delete_task_endpoint(record.id)["status"] == "cancelled"
+    assert main.delete_task_endpoint(_ID)["status"] == "cancelled"
 
 
 def _storage_collision(vault, monkeypatch):
@@ -396,6 +461,16 @@ APP_LOG_SITES = {
     "state_resolved": (_state_resolved, "[STATE] resolve_record: appended tombstone"),
     "state_collision": (_state_collision, "[STATE_SERVICE] Filename collision"),
     "state_found": (_state_found, "[STATE_EXTRACT] Found: open_loop"),
+    "state_invalid_type": (_state_invalid_type, "[STATE_EXTRACT] Skipping invalid type"),
+    "state_unknown_confidence": (_state_unknown_confidence,
+                                 "[STATE_EXTRACT] Found: open_loop (confidence: other)"),
+    "offer_confirmed": (_offer_reply("yes"), "[CONFIRM] User confirmed pending other action"),
+    "offer_declined": (_offer_reply("no"), "[CONFIRM] User declined pending other action"),
+    "offer_unmatched": (_offer_reply("synthetic unrelated remark"), "[CONFIRM] Unmatched response"),
+    "offer_image": (_offer_reply("yes", has_image=True), "[CONFIRM] Image exchange: pending other"),
+    "offer_clarified": (_offer_reply("yes", after_clarification=True),
+                        "[CONFIRM] Clarification superseded the pending other"),
+    "offer_written": (_offer_written, "[ASK_FIRST] Wrote pending_confirmation offer=other"),
     "timer_started": (_timer_started, "[TIMER] Started"),
     "timer_stopped": (_timer_stopped, "[TIMER] Stopped"),
     "task_offer": (_task_offer, "[TASK_HANDLER] Stored pending offer"),
@@ -422,6 +497,18 @@ def test_app_log_line_carries_no_id_and_no_path(site, vault, monkeypatch, caplog
     assert "SENTINEL" not in "\n".join(caplog.messages)
     # Control: the site logged its line, so the absence check covered it.
     assert [m for m in caplog.messages if m.startswith(line)], caplog.messages
+
+
+@pytest.mark.parametrize("offer, logged", [
+    ("ask_first", "ask_first"), ("repeat_search", "repeat_search"), (None, "-"),
+])
+def test_known_offer_and_action_are_logged_by_name(vault, monkeypatch, caplog, offer, logged):
+    monkeypatch.setattr(openai_adapter, "state_service", StateService(vault_path=vault))
+    with caplog.at_level(logging.INFO):
+        openai_adapter._write_pending_record("Offer.", "q", "sess_test_001", offer_kind=offer)
+        openai_adapter._check_pending_confirmation("sess_test_001", "yes")
+    assert f"[ASK_FIRST] Wrote pending_confirmation offer={logged} (6 chars)" in caplog.messages
+    assert "[CONFIRM] User confirmed pending web_search action (follow-up 0 chars)" in caplog.messages
 
 
 # ---------------------------------------------------------------------------
@@ -480,15 +567,47 @@ def test_verified_swap_logs_the_label_not_the_path(swap, caplog):
 
 
 # ---------------------------------------------------------------------------
+# Test isolation: no test writes to the repo's own logs/ folder
+# ---------------------------------------------------------------------------
+
+
+def test_every_log_folder_is_redirected(redirect_log_folders):
+    """Every folder src/ builds under logs/ has a temp stand-in, except the
+    guard counters, whose recorder is off under pytest."""
+    named = {match for file in _SRC.rglob("*.py")
+             for match in re.findall(r'/ "logs" / "(\w+)"', file.read_text(encoding="utf-8-sig"))}
+    assert "audit" in named  # control: the pattern finds the writers
+    redirected = {folder.name for folder in redirect_log_folders.iterdir()}
+    assert named - {"observability"} <= redirected
+
+
+def test_a_write_to_the_watched_log_folder_is_recorded(tmp_path, monkeypatch):
+    """Control for conftest's fail_on_real_log_write, on a stand-in folder."""
+    assert real_log_writes.root == REPO_ROOT / "logs"
+    monkeypatch.setattr(real_log_writes, "root", tmp_path / "watched")
+    (tmp_path / "watched").mkdir()
+    (tmp_path / "elsewhere.log").write_text("x", encoding="utf-8")
+    assert real_log_writes.paths == []
+    log_file = tmp_path / "watched" / "a.log"
+    log_file.write_text("x", encoding="utf-8")
+    assert len(real_log_writes.paths) == 1
+    log_file.read_text(encoding="utf-8")
+    assert len(real_log_writes.paths) == 1
+    real_log_writes.paths.clear()
+
+
+# ---------------------------------------------------------------------------
 # Source guard: a new log line has to keep IDs and paths out
 # ---------------------------------------------------------------------------
 
-_LEVELS = {"debug", "info", "warning", "error", "exception", "critical"}
+_LEVELS = {"debug", "info", "warning", "error", "exception", "critical", "log"}
+_EXCEPTION_NAMES = {"e", "ex", "exc", "err", "error"}
+_EXCEPTION_TEXT = "exception text"
 # A record's timestamp is its ID, and names its file. "f" and "p" are the names
 # this repo gives a file in a loop.
 _ID_OR_PATH = re.compile(
     r"^(id|(.*_)?(session|record|project|task|timer|pending|doc|chunk)_id|"
-    r"(.*_)?(path|timestamp|filename)|f|p)$")
+    r"(.*_)?(ids|path|paths|timestamp|filename)|f|p|" + _EXCEPTION_TEXT + r")$")
 # Holds a record's file in this repo, so its .name is an ID too.
 _RECORD_FILES = {"f", "p", "file_path"}
 # Debug-gated (EMBER_DEBUG): the review log's own file name, a write time.
@@ -496,13 +615,35 @@ _ALLOWED = {
     ("llm/adapter.py", "log_path"),
     # Debug-gated too: the loop variable is a message part, not a file.
     ("api/openai_adapter.py", "p"),
+    # Rule names from config/constitution.yaml, not record IDs.
+    ("safety/review_service.py", "active_principle_ids"),
 }
+
+
+def _is_exception(node) -> bool:
+    return isinstance(node, ast.Name) and node.id in _EXCEPTION_NAMES
 
 
 def _logged_names(node):
     """Identifiers whose value a logged expression prints. A length, a type, a
     label, a comparison and the .name of a file that is no record print
-    something else."""
+    something else. An exception passed as its own argument is left alone:
+    ExceptionTextRedactor reduces it to its type, but it cannot see text that
+    str(), repr() or an f-string already baked in."""
+    if isinstance(node, ast.FormattedValue) and _is_exception(node.value):
+        yield _EXCEPTION_TEXT
+        return
+    if isinstance(node, ast.Call):
+        if (isinstance(node.func, ast.Name) and node.func.id in ("str", "repr")
+                and any(_is_exception(arg) for arg in node.args)):
+            yield _EXCEPTION_TEXT
+            return
+        if (isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+                and node.args and isinstance(node.args[0], ast.Constant)):
+            yield str(node.args[0].value)
+            for default in node.args[1:]:
+                yield from _logged_names(default)
+            return
     if isinstance(node, ast.Compare):
         return
     if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
@@ -549,6 +690,16 @@ def test_no_logger_call_in_src_is_passed_an_id_or_a_path():
     pytest.param("logger.info('x %s', record.timestamp)", True, id="control-timestamp"),
     pytest.param("logger.info('x %s', file_path.name)", True, id="control-record-file-name"),
     pytest.param("logger.info('x', extra={'s': session_id})", True, id="control-keyword"),
+    pytest.param("logger.info('x %s', r.get('id'))", True, id="control-get"),
+    pytest.param("logger.info('x %s', r.get('kind', session_id))", True, id="control-get-default"),
+    pytest.param("logger.info('x %s', source_record_ids)", True, id="control-plural"),
+    pytest.param("logger.info('x %s', str(exc))", True, id="control-exception-str"),
+    pytest.param("logger.info('x %s', repr(e))", True, id="control-exception-repr"),
+    pytest.param("logger.info(f'x {exc}')", True, id="control-exception-f-string"),
+    pytest.param("logger.log(logging.INFO, 'x %s', session_id)", True, id="control-log-level"),
+    pytest.param("logger.info('x %s', r.get('kind'))", False, id="get-other-key"),
+    pytest.param("logger.info('x %s', exc)", False, id="exception-argument"),
+    pytest.param("logger.info(f'x {type(exc).__name__}')", False, id="exception-type"),
     pytest.param("logger.info('x %s', index_path.name)", False, id="index-file-name"),
     pytest.param("logger.info('x %s', _log_label(p))", False, id="label"),
     pytest.param("logger.info('x %s', project_id is not None)", False, id="comparison"),

@@ -138,6 +138,10 @@ Both are post-generation. Both produce allow/revise outcomes. They run independe
 - ADR-016 (nature layer) -- grounding check does not apply to identity/character responses.
 - ADR-018 (intent-aware type gating) -- grounding check is downstream of type gating.
 
+## Amendment (2026-12-23, logged fields)
+
+The Logging section above lists `unsupported_claims`. That field is not logged and must not be: a claim is a quote from the reply, which can be vault content. An entry holds `timestamp`, `type`, `intent_class`, `triggered`, `grounded` and `revision_triggered`.
+
 ## References
 
 - Grounding verification research (RAG faithfulness evaluation, 2024-2025)

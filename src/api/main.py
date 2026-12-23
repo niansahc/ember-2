@@ -90,7 +90,9 @@ def configure_app_logging() -> Path | None:
     single basicConfig call is a no-op when the root logger already has
     handlers, so re-running this does not stack duplicate handlers. httpx and
     httpcore log full request URLs at INFO (web search queries ride in the
-    URL), so they are held at WARNING. The file handler carries
+    URL), so they are held at WARNING. slowapi logs the request path, record
+    IDs included, at WARNING when a limit is hit, so it is held at ERROR; the
+    audit log still records the 429. The file handler carries
     ExceptionTextRedactor. Returns the log path, or None when the
     file cannot be opened (the API must still start).
     """
@@ -114,6 +116,7 @@ def configure_app_logging() -> Path | None:
     logging.basicConfig(level=logging.INFO, format=_APP_LOG_FORMAT, handlers=[handler])
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("slowapi").setLevel(logging.ERROR)
     return path
 
 

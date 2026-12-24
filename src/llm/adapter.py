@@ -198,7 +198,7 @@ from src.llm.aux_client import (
 from src.llm.context_size import num_ctx_for
 from src.llm.prompt_builder import PromptBuilder
 from src.llm.prompt_guardrail import OLLAMA_NUM_PREDICT, trim_to_fit
-from src.llm.refusal import RefusalText, is_review_refusal
+from src.llm.refusal import FallbackText, RefusalText, is_review_refusal
 from src.memory.service import MemoryService
 from src.reflection.session_summary import write_session_summary
 from src.safety.models import SafetyReviewContext
@@ -601,7 +601,7 @@ class LLMAdapter:
         if not final_response or not final_response.strip():
             logger.warning("[RESPONSE] Empty final_response - surfacing fallback message")
             before_guard = final_response
-            final_response = (
+            final_response = FallbackText(
                 "I had trouble generating a response to that. Try rephrasing, "
                 "or let me know what you're actually trying to figure out."
             )

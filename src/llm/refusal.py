@@ -1,7 +1,8 @@
 """
 src/llm/refusal.py
 
-The constitutional review's refusal, as the chat path receives it.
+Reply texts whose type carries an outcome to the chat path: the constitutional
+review's refusal, and the adapter's fixed line for an empty reply.
 
 When the review decides refuse_redirect, LLMAdapter returns the refusal as a
 RefusalText: a str whose type is the review's outcome. The chat path reads
@@ -15,6 +16,9 @@ The type replaced a list of refusal phrases. A real refusal is model-written
 (RefusalRedirect.as_text(): reason plus safer alternative) or the review's
 heuristic fallback, and neither matched the list, so a refused ask-first
 exchange got the search offer in place of the refusal.
+
+FallbackText works the same way for the fixed line LLMAdapter sends when the
+model returned nothing. The grounding lookup logs it as fixed text (ADR-019).
 """
 
 from __future__ import annotations
@@ -31,3 +35,15 @@ class RefusalText(str):
 def is_review_refusal(text: object) -> bool:
     """True when `text` is the constitutional review's refusal."""
     return isinstance(text, RefusalText)
+
+
+class FallbackText(str):
+    """LLMAdapter's fixed line for an empty reply. As with RefusalText, read
+    the type before transforming the text."""
+
+    __slots__ = ()
+
+
+def is_fallback(text: object) -> bool:
+    """True when `text` is the adapter's fixed line, not a model reply."""
+    return isinstance(text, FallbackText)

@@ -20,6 +20,8 @@ What it does establish is that three layers which might be expected to catch a c
 
 **Grounding verification cannot see it.** ADR-019's oracle asks whether the response contains factual claims about the user not present in the retrieved context (`src/safety/grounding_check.py:34-43`). A superseded record *is* in the retrieved context, so the assertion passes. ADR-019 places "whether retrieved content is itself accurate" outside its scope (`ADR-019:40`), on the reasonable ground that the vault is the source of truth -- reasoning that holds and produces the wrong result here, because the vault contained both records and the oracle was shown one.
 
+> **Note (2026-12-24):** a code lookup replaced the oracle, and `grounding_check.py` was deleted (ADR-019 amendment of 2026-12-23). The lookup also passes a superseded record.
+
 And timestamps were present. Per-item dates and deterministic age labels already render for retrieved memory items (`src/llm/prompt_builder.py:995-1008`), described elsewhere in that file as "the measured mitigation (metadata framing: timestamp + source per item)" (`:1266`). `docs/research/memory-trust-gap-followup.md:143-145` argues that raw append-only storage is not the exposure, precisely because a correction is honestly dated newer than what it corrects. That argument is right, and this failure happened anyway, because nothing connected the two records and neither was asked to answer for the other.
 
 What is missing is a relation between two records. No amount of reading either record better supplies it.

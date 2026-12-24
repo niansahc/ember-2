@@ -52,8 +52,8 @@ from src.tools.web_search import NO_REPEAT_OFFER_REASONS, search_text_from
 from src.llm import generation_telemetry as telemetry
 from src.llm.adapter import LLMAdapter, StatusSignal
 from src.llm.ask_first_validator import drop_code_offer, has_first_person_marker
-# The review's refuse_redirect outcome, read from the generated reply's type.
-from src.llm.refusal import is_review_refusal
+# Outcomes read from the generated reply's type.
+from src.llm.refusal import is_fallback, is_review_refusal
 from src.onboarding.service import OnboardingService
 from src.state.state_extractor import StateExtractor
 from src.state.state_service import StateService
@@ -2731,12 +2731,13 @@ def _complete_exchange(
         pending_guard=pending_guard,
     )
 
-    def _run_postgen(reply: str, review_refused: bool = False, emptied: bool = False):
+    def _run_postgen(reply: str, review_refused: bool = False, fixed_text: bool = False):
         """run_post_gen_pipeline with the arguments every path passes, read
         at call time (src/llm/post_gen_pipeline.py). review_refused is the
         review's refuse_redirect outcome, read from the generated reply's
-        type before anything transformed it (src/llm/refusal.py). emptied:
-        the coaching filter removed the whole reply and the caller filled it.
+        type before anything transformed it (src/llm/refusal.py). fixed_text:
+        the reply is already Ember's own fixed line, because the model
+        returned nothing or the coaching filter removed the whole reply.
 
         Also runs the watch-only grounding lookup (ADR-019 amendment) on the
         text as the model's last step left it. It never changes the reply."""
@@ -2772,7 +2773,7 @@ def _complete_exchange(
         telemetry.log_text_step("postgen_pipeline", reply, result.reply)
         grounding_lookup.log_check(
             check, intent=_intent_class, stream=bool(body.stream),
-            fixed_text=emptied or result.replaced,
+            fixed_text=fixed_text or result.replaced,
         )
         return result
 
@@ -2930,12 +2931,12 @@ def _complete_exchange(
                 # no coaching filter, no substitution or offer in the post-gen
                 # pipeline.
                 _review_refused = is_review_refusal(full_reply)
+                _fixed_text = is_fallback(full_reply)
 
                 # 3. Coaching-frame filter - post-generation, pre-stream.
                 # Skipped on a constitutional refusal: short refusals like
                 # "I can't help with that." match coaching-closing patterns
                 # and get deleted, producing a blank response.
-                _emptied = False
                 if not _review_refused:
                     from src.llm.coaching_filter import filter_coaching_frame
                     _before = full_reply
@@ -2947,8 +2948,8 @@ def _complete_exchange(
                     # Post-coaching empty check - if coaching_filter
                     # stripped the entire response (e.g. short refusal
                     # matched a closing pattern), refill immediately.
-                    _emptied = not full_reply or not full_reply.strip()
-                    if _emptied:
+                    if not full_reply or not full_reply.strip():
+                        _fixed_text = True
                         _before = full_reply
                         full_reply = (
                             "I had trouble generating a response to that. "
@@ -2971,7 +2972,7 @@ def _complete_exchange(
                 # validated text.
                 _postgen = await _bound_off_loop(
                     _turn_vault, _run_postgen,
-                    full_reply, review_refused=_review_refused, emptied=_emptied,
+                    full_reply, review_refused=_review_refused, fixed_text=_fixed_text,
                 )
                 full_reply = _postgen.reply
                 # When the post-gen pipeline substituted the response
@@ -3125,6 +3126,7 @@ def _complete_exchange(
     # The review's refuse_redirect outcome, read from the reply's type before
     # anything transforms the text (src/llm/refusal.py).
     _review_refused_ns = is_review_refusal(reply)
+    _fixed_text_ns = is_fallback(reply)
 
     # Coaching-frame filter - post-generation, pre-return.
     # Skipped on a constitutional refusal, which is never rewritten.
@@ -3139,7 +3141,8 @@ def _complete_exchange(
 
     # Post-gen validators (source / vision / ask-first / empty-guard).
     # Non-streaming path: runs before final JSONResponse return.
-    _postgen_ns = _run_postgen(reply, review_refused=_review_refused_ns)
+    _postgen_ns = _run_postgen(
+        reply, review_refused=_review_refused_ns, fixed_text=_fixed_text_ns)
     reply = _postgen_ns.reply
     if _postgen_ns.ask_first_substituted or _postgen_ns.web_refusal_substituted:
         used_vault = False

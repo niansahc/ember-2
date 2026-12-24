@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -28,6 +29,9 @@ logger = logging.getLogger("ember.grounding_lookup")
 
 _LOG_DIR = Path(__file__).resolve().parents[2] / "logs" / "grounding"
 RETENTION_DAYS = 90
+# Turns are locked per conversation, so two can log at once, and concurrent
+# appends to one file lose lines on Windows.
+_log_lock = threading.Lock()
 
 
 @dataclass
@@ -407,13 +411,14 @@ def log_check(check: Check | None, *, intent: str, stream: bool, fixed_text: boo
             **{f"evidence_{name}": count for name, count in check.evidence.items()},
             "lookup_ms": round(check.ms, 2),
         })
-        _LOG_DIR.mkdir(parents=True, exist_ok=True)
         path = _LOG_DIR / f"{now.date()}.log"
-        first_today = not path.exists()
-        with path.open("a", encoding="utf-8") as f:
-            f.write(line + "\n")
-        if first_today:
-            _delete_old_logs(now.date())
+        with _log_lock:
+            _LOG_DIR.mkdir(parents=True, exist_ok=True)
+            first_today = not path.exists()
+            with path.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+            if first_today:
+                _delete_old_logs(now.date())
     except Exception as exc:
         logger.warning("[GROUNDING] log write failed: %s", type(exc).__name__)
 
@@ -427,4 +432,7 @@ def _delete_old_logs(today: date) -> None:
         except ValueError:
             continue
         if day < oldest:
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("[GROUNDING] retention delete failed: %s", type(exc).__name__)

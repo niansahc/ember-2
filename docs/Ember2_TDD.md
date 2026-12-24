@@ -3095,9 +3095,9 @@ The grounding lookup asks: does the evidence support what this response says abo
 
 The lookup makes no model call. It finds sentences that make a personal claim and looks their names, places, dates and numbers up in the evidence: vault records, state, tasks, reflections and the user's own turns in the conversation. For "you told me" claims it looks for the main words. Web results, the history summary and Ember's own replies are not evidence. An unclear match passes.
 
-It runs on every reply, streaming and non-streaming, after the coaching filter and before the final post-generation checks. Three kinds of reply are skipped: constitutional refusals, fixed text written by Ember's code, and replies to a message with an image.
+It runs on every generated reply, streaming and non-streaming, after the coaching filter and before the final post-generation checks. Three kinds of reply are skipped: constitutional refusals, fixed text written by Ember's code, and replies to a message with an image.
 
-**Watch-only:** the lookup changes no reply. It writes one line of counts per reply to `logs/grounding/YYYY-MM-DD.log`: no reply text, names or IDs. Files are kept for 90 days. Switching it to editing is a separate approved change, after it passes a labelled set written by someone else (ADR-019).
+**Watch-only:** the lookup changes no reply. It writes one line of counts per generated reply to `logs/grounding/YYYY-MM-DD.log`: no reply text, names or IDs. Four cases write no line: onboarding replies, search-clarification replies, replies saying that vision is unavailable, and a lookup that failed. The first three are sent before any reply is generated. Files are kept for 90 days. Switching it to editing is a separate approved change, after it passes a labelled set written by someone else (ADR-019).
 
 The user's own turns are kept per conversation, in process only, up to 200,000 characters (`src/context/conversation_buffer.py`).
 

@@ -47,7 +47,7 @@ The grounding check is scoped to personal factual claims only -- claims about th
 
 ### Trigger Conditions
 
-> **Superseded** by the amendment of 2026-12-23 (code lookup replaces the model check): every reply is checked, with three exceptions.
+> **Superseded** by the amendment of 2026-12-23 (code lookup replaces the model check): every generated reply is checked, with three exceptions.
 
 The grounding check is triggered by intent class, not universally. Running it on every response adds latency without proportional benefit.
 
@@ -176,7 +176,7 @@ The model check and the revision pass are removed. A deterministic lookup replac
 
 **Lookup.** The lookup finds sentences that make a personal claim. It looks for their names, dates, numbers and places in the evidence. For "you told me" claims it looks for the main words in the user's turns and records. When a match is unclear, the claim passes.
 
-**Trigger.** Every reply, on the streaming and non-streaming paths. Intent is logged and decides nothing. Skipped: constitutional refusals, fixed text written by Ember's code, and replies to a message with an image, because the image is not in the evidence. This replaces the Trigger Conditions section. That section existed to limit model calls, and there are none now.
+**Trigger.** Every generated reply, on the streaming and non-streaming paths. Intent is logged and decides nothing. Skipped: constitutional refusals, fixed text written by Ember's code, and replies to a message with an image, because the image is not in the evidence. This replaces the Trigger Conditions section. That section existed to limit model calls, and there are none now.
 
 **Order.** Constitutional review, coaching filter, grounding lookup, final post-generation checks, then the reply is stored and sent. The original text says the grounding check runs before constitutional review; the code never did that, and this order replaces it. The lookup runs after every step where the model can write text, and before Ember's fixed lines are added. Replies are still buffered before streaming (ADR-036).
 
@@ -198,7 +198,9 @@ The lookup ships in watch-only mode: it logs and changes no reply. Switching it 
 
 ### Logging
 
-One line per reply in `logs/grounding/YYYY-MM-DD.log`, metadata only: time, intent, streaming or not, skip reason, sentence count, personal claim count, flags by kind (name or place, number or date, "you told me"), what editing would have done, evidence count by source, and lookup time in milliseconds. No reply text, no flagged words, no names and no IDs. This replaces the Logging section and the logged fields in the earlier 2026-12-23 amendment.
+One line per generated reply in `logs/grounding/YYYY-MM-DD.log`, metadata only: time, intent, streaming or not, skip reason, sentence count, personal claim count, flags by kind (name or place, number or date, "you told me"), what editing would have done, evidence count by source, and lookup time in milliseconds. No reply text, no flagged words, no names and no IDs. This replaces the Logging section and the logged fields in the earlier 2026-12-23 amendment.
+
+Four cases write no line: onboarding replies, search-clarification replies, replies saying that vision is unavailable, and a lookup that failed. The first three are sent before any reply is generated.
 
 Files are kept for 90 days. When the first entry of a new day is written, older files in that folder with a daily log name are deleted.
 

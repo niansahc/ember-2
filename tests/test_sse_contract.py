@@ -24,8 +24,8 @@ from src.api.sse import (
     sse_vault_sources,
 )
 
-# Every status value the backend emits today (openai_adapter _status_event
-# calls + StatusSignal names from adapter.py, per ADR-040).
+# Every status value in the contract (ADR-040). `verifying` and `refining` are
+# not currently sent.
 STATUS_VALUES = ["searching", "review_pending", "review_complete", "verifying", "refining"]
 
 _ID = "chatcmpl-golden"

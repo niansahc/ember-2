@@ -143,9 +143,6 @@ def _chat(
         stack.enter_context(patch.object(oa.llm_adapter, "generate_response_iter", side_effect=_iter))
         stack.enter_context(patch.object(oa.llm_adapter, "generate_response_stream", side_effect=_stream))
         stack.enter_context(patch.object(oa.llm_adapter, "generate_response", side_effect=_full))
-        stack.enter_context(patch(
-            "src.safety.grounding_check.run_grounding_check", return_value=(True, None),
-        ))
         # Identity: the coaching filter's semantic check would call a model.
         stack.enter_context(patch(
             "src.llm.coaching_filter.filter_coaching_frame",

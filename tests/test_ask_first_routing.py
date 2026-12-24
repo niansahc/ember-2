@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import inspect
 from contextlib import ExitStack
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -83,8 +83,7 @@ def _seed_pending(session_id, query=QUERY):
 def _turn(client, test_vault, responses, *, query, session_id, stream=False,
           autonomous=False, vault_enabled=True, real_classifier=False,
           request_policy=None, awaiting_search=False, reply=MODEL_REPLY,
-          fail=None, record_reply_error=None, image=False, coaching=None,
-          grounding=(True, None)):
+          fail=None, record_reply_error=None, image=False, coaching=None):
     """One /v1/chat/completions turn. _check_pending_confirmation and
     _write_pending_confirmation are REAL and run against the test vault.
     request_policy replaces the request classifier's web_search verdict;
@@ -93,8 +92,7 @@ def _turn(client, test_vault, responses, *, query, session_id, stream=False,
     image sends an image whose vision preprocessing fails. A failing turn
     returns resp None (a raise reached the test client) or the error stream,
     and text "". coaching replaces the coaching filter (default: returns the
-    reply unchanged); grounding is what the grounding check returns on the
-    streaming path.
+    reply unchanged).
     Returns (resp, text, llm mock, requests.get mock)."""
     adapter = _adapter()
     from src.context.policies import _web_search_policy
@@ -138,10 +136,6 @@ def _turn(client, test_vault, responses, *, query, session_id, stream=False,
         stack.enter_context(patch("src.llm.coaching_filter.filter_coaching_frame",
                                   new=coaching or MagicMock(
                                       side_effect=lambda reply, *a, **kw: reply)))
-        stack.enter_context(patch("src.safety.grounding_check.should_short_circuit_grounding",
-                                  return_value=False))
-        stack.enter_context(patch("src.safety.grounding_check.run_grounding_check",
-                                  new=AsyncMock(return_value=grounding)))
         llm.generate_response.return_value = reply
         llm.generate_response_iter.return_value = iter([reply])
         if fail is not None:

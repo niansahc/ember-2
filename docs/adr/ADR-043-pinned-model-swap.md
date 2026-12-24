@@ -73,6 +73,9 @@ coaching filter, deviation detector, reflection and lodestone synthesis,
 onboarding formatting, and state extraction. The grounding verifier is pinned to
 a hardcoded literal independently of this decision and is untouched.
 
+> **Note (2026-12-24):** the grounding verifier no longer exists. A code lookup with no
+> model call replaced it (ADR-019 amendment of 2026-12-23).
+
 ### The context-window write is removed, not gated
 
 `POST /model` also called `conversation_buffer.set_context_window(model)`. That

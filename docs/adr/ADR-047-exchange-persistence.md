@@ -105,6 +105,8 @@ of what the client sends and is kept.
    "vision_unavailable")`.
 5. Generation; `_commit_delivery` on success (ADR-015, unchanged).
 6. Grounding, revision, coaching, post-gen, the final empty-reply check.
+   **Note (2026-12-24):** now coaching, grounding lookup, post-gen, the final
+   empty-reply check. There is no revision (ADR-019 amendment of 2026-12-23).
 7. `record_reply`, then the one deviation run (ADR-026, issue #164).
 8. The pending confirmation (ADR-038). Amended by ADR-048: written before
    step 7's `record_reply` (see Amendment).

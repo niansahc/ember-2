@@ -97,6 +97,9 @@ replaced (`REFUSAL_PATTERNS`) matched neither the model-written refusal
 heuristic fallback, so a refused ask-first exchange got S1 and a pending
 search.
 
+> **Note (2026-12-24):** no reply gets a grounding revision pass any more. A
+> refusal is skipped by the grounding lookup (ADR-019 amendment of 2026-12-23).
+
 ### 2. The model never offers
 
 - **The always-on prompt text no longer asks for offers.** The date section

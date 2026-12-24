@@ -18,6 +18,10 @@ _MAX_LIVE_BUFFERS = 16
 # the set without limit. LRU eviction keeps the most-recently hedged records.
 _HEDGED_RECORD_IDS_MAX = 50
 
+# ADR-019 amendment: how much of the user's own text one conversation keeps as
+# evidence for the grounding lookup. The oldest turns are dropped first.
+USER_TURNS_MAX_CHARS = 200_000
+
 # Approximate token counts for common Ollama models.
 # Used by num_ctx_for (src/llm/context_size.py) to size the Ollama context budget.
 #
@@ -131,6 +135,29 @@ class ConversationBuffer:
         # finalizes the response — so failed LLM calls or stripped hedges don't
         # leave spurious marks that suppress confidence blocks on later turns.
         self.pending_hedge_record_ids: list[str] = []
+        # The user's own turns as sent, without the notes Ember adds for the
+        # model (ADR-019 amendment). Evidence for the grounding lookup only:
+        # compression leaves it alone, no prompt renders it, and it is never
+        # written to disk.
+        self._user_texts: list[str] = []
+
+    def record_user_text(self, text: str) -> None:
+        """Keep one user turn as evidence. A repeat of the previous turn is a
+        retry and is stored once."""
+        if not text.strip():
+            return
+        text = text[-USER_TURNS_MAX_CHARS:]
+        with self._lock:
+            if self._user_texts and self._user_texts[-1] == text:
+                return
+            self._user_texts.append(text)
+            total = sum(len(t) for t in self._user_texts)
+            while total > USER_TURNS_MAX_CHARS:
+                total -= len(self._user_texts.pop(0))
+
+    def user_texts(self) -> list[str]:
+        with self._lock:
+            return list(self._user_texts)
 
     def add_turn(self, user: str, assistant: str) -> None:
         user_lower = user.lower()
@@ -303,6 +330,11 @@ class ConversationBufferStore:
         creating one. Readers outside a turn (delete, reflect) use this."""
         with self._lock:
             return self._buffers.get((vault_key(vault_path), session_id))
+
+    def drop(self, vault_path, session_id: str) -> None:
+        """Drop this conversation's buffer, if one is live."""
+        with self._lock:
+            self._buffers.pop((vault_key(vault_path), session_id), None)
 
     def clear(self) -> int:
         """Drop every buffer. Called on vault swap. Returns the count."""

@@ -660,6 +660,9 @@ class PromptBuilder:
                     r for r in records
                     if r.get("taxonomy_category") != "relational"
                 ]
+            context_packet.lodestone_texts[:] = [
+                r["value"] for r in records if r.get("value")
+            ]
             return to_prompt_text(records)
         except Exception as exc:
             logger.warning("[PROMPT] Lodestone living layer failed: %s", type(exc).__name__)

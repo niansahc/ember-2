@@ -22,7 +22,9 @@ Measured with 20 synthetic prompts, one PC, Ollama 0.40.21, qwen3:8b:
 1. `num_ctx_for(model, host)` in `src/llm/context_size.py` is the only source
    of `num_ctx`. Every Ollama chat call sends it: main generation, auxiliary
    calls, the grounding check and revision, vision, and background synthesis.
-   Embedding calls are not covered.
+   Embedding calls are not covered. **Note (2026-12-24):** the grounding check
+   and revision no longer exist, and the lookup that replaced them calls no
+   model (ADR-019 amendment of 2026-12-23).
 2. The default is 80% of the model's declared window, capped at 16384 on the
    local host and 32768 on a remote generation host.
 3. The `context_length` preference overrides the default on the host that

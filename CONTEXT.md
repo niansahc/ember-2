@@ -73,6 +73,16 @@ _Avoid_: B2, bare-marker reply
 Whether the model reasons before it writes an assistant **Turn**. The user switches it on or off; it is off by default. It applies only to generating the reply, never to Ember's other model calls (review, classification, extraction, reflection). A cloud model, or a model without thinking support, is not affected.
 _Avoid_: reasoning mode, think mode
 
+### Grounding
+
+**Evidence**:
+What Ember may rely on when it states something about the user: vault records, state, tasks, reflections, and the user's own turns, including the current message. Web results are evidence for claims about the world, not for claims about the user. Ember's own earlier replies are never evidence.
+_Avoid_: retrieved context, grounding context
+
+**Personal claim**:
+A statement in Ember's reply that gives a specific fact about the user or their life (a name, date, number, place or event), or says the user said or did something. A reading of the user's mood and a generalization about their habits are not personal claims.
+_Avoid_: factual claim, unsupported claim
+
 ## Relationships
 
 - A **Conversation** has many **Exchanges**, in order. It is created with its first user **Turn**, so Ember never creates an empty one.

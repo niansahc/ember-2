@@ -23,7 +23,7 @@ from __future__ import annotations
 import ast
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -276,10 +276,6 @@ def _turn(client, responses, *, query=_QUERY, stream=False, autonomous=True,
                 return_value=pending if confirm else None))
         stack.enter_context(patch("src.llm.coaching_filter.filter_coaching_frame",
                                   side_effect=lambda reply, *a, **kw: reply))
-        stack.enter_context(patch("src.safety.grounding_check.should_short_circuit_grounding",
-                                  return_value=False))
-        stack.enter_context(patch("src.safety.grounding_check.run_grounding_check",
-                                  new=AsyncMock(return_value=(True, None))))
         llm.generate_response.return_value = reply
         llm.generate_response_iter.return_value = iter([reply])
 

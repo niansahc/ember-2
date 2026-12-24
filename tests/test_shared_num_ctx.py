@@ -12,10 +12,8 @@ reaches an Ollama server.
 from __future__ import annotations
 
 import ast
-import asyncio
 from pathlib import Path
 
-import httpx
 import pytest
 
 import src.core.preferences as preferences
@@ -23,7 +21,6 @@ import src.llm.adapter as adapter_module
 import src.reflection.lodestone_synthesis as lodestone_synthesis
 import src.safety.deviation_detector as deviation_detector
 from src.llm.vision_service import VisionService
-from src.safety.grounding_check import run_grounding_check, run_revision_pass
 from tests.test_adapter_context_window import _bare_adapter
 from tests.test_aux_call_timeouts import (
     _run_lodestone_inference,
@@ -62,14 +59,6 @@ def _run_stage3():
         _call_stage3()
 
 
-def _run_grounding_check():
-    asyncio.run(run_grounding_check("Synthetic reply.", "Synthetic record."))
-
-
-def _run_revision():
-    asyncio.run(run_revision_pass("Synthetic reply.", "Synthetic claim."))
-
-
 def _run_lodestone_synthesis():
     lodestone_synthesis._ollama_text("Synthetic prompt.", num_predict=30)
 
@@ -86,8 +75,6 @@ def _run_vision():
 _ANSWER_SITES = {"answer": _run_answer, "answer_stream": _run_answer_stream}
 _AUX_SITES = {
     "stage3": _run_stage3,
-    "grounding_check": _run_grounding_check,
-    "grounding_revision": _run_revision,
     "review": _run_review,
     "buffer_summary": _run_summarize,
     "identity_check": _run_identity_check,
@@ -117,15 +104,10 @@ def sent(monkeypatch):
         record(kwargs)
         return iter([_REPLY]) if kwargs.get("stream") else _REPLY
 
-    async def fake_post(self, url, json=None, **kwargs):
-        record(json)
-        return httpx.Response(200, json=_REPLY, request=httpx.Request("POST", url))
-
     class RemoteClient:
         chat = staticmethod(fake_chat)
 
     monkeypatch.setattr("ollama.chat", fake_chat)
-    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     monkeypatch.setattr(adapter_module, "_client_for_host", lambda host: RemoteClient)
     monkeypatch.setattr("src.core.config.get_ember_model", lambda: _MODEL)
     return requests

@@ -11,7 +11,6 @@ All fixtures are synthetic. ASCII only.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
@@ -216,67 +215,6 @@ def test_aux_call_logs_its_tag_step_and_options(telemetry_on, caplog):
     assert PROMPT_SENTINEL not in caplog.text
 
 
-def _fake_async_post(reply: dict):
-    async def fake_post(self, url, json=None, **kwargs):
-        return httpx.Response(200, json=reply, request=httpx.Request("POST", url))
-    return fake_post
-
-
-def test_grounding_check_and_revision_each_log_a_line(telemetry_on, caplog, monkeypatch):
-    from src.safety.grounding_check import run_grounding_check, run_revision_pass
-
-    reply = {**_ollama_reply(""), "done_reason": "length", "eval_count": 50}
-    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_async_post(reply))
-    with caplog.at_level("INFO", logger="ember.telemetry"):
-        asyncio.run(run_grounding_check(PROMPT_SENTINEL, "a synthetic record"))
-        asyncio.run(run_revision_pass(PROMPT_SENTINEL, "a synthetic claim"))
-    check, revision = (_fields(line) for line in _gen_call_lines(caplog))
-    assert (check["tag"], check["step"]) == ("GROUNDING", "check")
-    assert check["ollama"] == "0.0.test"
-    assert check["num_predict"] == "50" and check["think"] == "unset"
-    assert check["done_reason"] == "length" and check["eval"] == "50"
-    assert (revision["tag"], revision["step"]) == ("GROUNDING", "revision")
-    assert revision["num_predict"] == "unset" and revision["num_ctx"] == "16384"
-    assert PROMPT_SENTINEL not in caplog.text
-
-
-def test_grounding_looks_up_the_version_off_the_event_loop(telemetry_on, caplog, monkeypatch):
-    """The version lookup is a blocking GET; on the grounding path it runs
-    in a worker thread, so a slow or dead host never stalls the loop."""
-    import threading
-
-    from src.safety.grounding_check import run_revision_pass
-
-    lookup_threads = []
-
-    def recording_version(host):
-        lookup_threads.append(threading.current_thread())
-        return "0.0.off-loop"
-
-    async def timeout_post(self, url, json=None, **kwargs):
-        raise httpx.ReadTimeout("synthetic", request=httpx.Request("POST", url))
-
-    monkeypatch.setattr(telemetry, "ollama_version", recording_version)
-    monkeypatch.setattr(httpx.AsyncClient, "post", timeout_post)
-    with caplog.at_level("INFO", logger="ember.telemetry"):
-        asyncio.run(run_revision_pass("original", "claim"))
-    assert lookup_threads, "the lookup must run"
-    assert threading.main_thread() not in lookup_threads
-    assert _fields(_gen_call_lines(caplog)[0])["ollama"] == "0.0.off-loop"
-
-
-def test_grounding_revision_failure_logs_the_outcome(telemetry_on, caplog, monkeypatch):
-    from src.safety.grounding_check import run_revision_pass
-
-    async def timeout_post(self, url, json=None, **kwargs):
-        raise httpx.ReadTimeout("synthetic", request=httpx.Request("POST", url))
-
-    monkeypatch.setattr(httpx.AsyncClient, "post", timeout_post)
-    with caplog.at_level("INFO", logger="ember.telemetry"):
-        assert asyncio.run(run_revision_pass("original", "claim")) == "original"
-    assert _fields(_gen_call_lines(caplog)[0])["outcome"] == "timeout"
-
-
 def _state_extract():
     from src.state.state_extractor import StateExtractor
     StateExtractor(model="aux-model:1b")._do_extract(" ".join(["word"] * 12), "reply")
@@ -443,12 +381,12 @@ def _postgen_lines(caplog) -> dict[str, dict[str, str]]:
 def test_text_step_line_reports_lengths_and_termination(telemetry_on, caplog):
     with caplog.at_level("INFO", logger="ember.telemetry"):
         telemetry.log_text_step("coaching_filter", "One. Two " + REPLY_SENTINEL, "One. Two")
-        telemetry.log_text_step("grounding_revision", "abc", "One.")
+        telemetry.log_text_step("postgen_pipeline", "abc", "One.")
     lines = _postgen_lines(caplog)
     assert lines["coaching_filter"] == {
         "step": "coaching_filter", "before": str(len("One. Two " + REPLY_SENTINEL)),
         "after": "8", "ends_terminated": "false"}
-    assert lines["grounding_revision"]["ends_terminated"] == "true"
+    assert lines["postgen_pipeline"]["ends_terminated"] == "true"
     assert REPLY_SENTINEL not in caplog.text
 
 
@@ -466,20 +404,15 @@ def test_streaming_turn_logs_each_text_step(telemetry_on, keyless_client, caplog
     draft = "A synthetic draft reply that runs for two sentences. " + REPLY_SENTINEL + " ends."
     revised = "A synthetic draft reply."
 
-    async def fake_revision(response, claims, model="qwen3:8b"):
-        return revised
-
     with caplog.at_level("INFO", logger="ember.telemetry"):
         resp = _post(keyless_client, stream=True, iter_items=[draft], extra=(
-            patch("src.safety.grounding_check.run_grounding_check",
-                  return_value=(False, "claim")),
-            patch("src.safety.grounding_check.run_revision_pass", side_effect=fake_revision),
+            patch("src.llm.coaching_filter.filter_coaching_frame", return_value=revised),
         ))
     assert resp.status_code == 200
     lines = _postgen_lines(caplog)
-    assert lines["grounding_revision"]["before"] == str(len(draft))
-    assert lines["grounding_revision"]["after"] == str(len(revised))
-    for step in ("coaching_filter", "postgen_pipeline", "store_reply"):
+    assert lines["coaching_filter"]["before"] == str(len(draft))
+    assert lines["coaching_filter"]["after"] == str(len(revised))
+    for step in ("postgen_pipeline", "store_reply"):
         assert step in lines
     assert REPLY_SENTINEL not in caplog.text
 

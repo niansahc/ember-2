@@ -8,9 +8,9 @@ Two layers:
 
   1. Model stub. Every httpx request to port 11434, on any host, raises
      httpx.ConnectError before a socket opens. The ollama client (sync and
-     async) and grounding_check's httpx.AsyncClient both go through httpx,
-     so every test sees what CI sees: Ollama unreachable, at once. A test
-     that needs a model answer installs its own fake, which takes precedence.
+     async) goes through httpx, so every test sees what CI sees: Ollama
+     unreachable, at once. A test that needs a model answer installs its own
+     fake, which takes precedence.
 
   2. Guard. Anything that bypasses httpx (requests, urllib, a raw socket)
      and opens a connection to port 11434 is refused with

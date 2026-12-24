@@ -31,6 +31,8 @@ Implement a two-stage post-generation filter in `src/llm/coaching_filter.py`.
 
 Post-generation, pre-stream. Runs after the model generates a response and before the response is streamed to the user. Runs after grounding verification (ADR-019), before final delivery.
 
+> **Note (2026-12-24):** the order is now reversed. The filter runs before the grounding lookup (ADR-019 amendment of 2026-12-23).
+
 ### Logging
 
 All interventions are logged with:
@@ -58,7 +60,7 @@ Flag detection and dimensional scoring use separate judge calls to prevent inter
 + Coaching-frame closings are caught systematically rather than relying on constitutional rules.
 + Logging provides full audit trail for filter tuning.
 + Stage 2 fires rarely — minimal latency impact in the common case.
-- Adds another post-generation step (after constitutional review and grounding check).
+- Adds another post-generation step (after constitutional review and grounding check). **Note (2026-12-24):** the grounding step now runs after this one (ADR-019 amendment of 2026-12-23).
 - Pattern list requires ongoing maintenance as new failure modes are discovered.
 - Stage 2 model call adds latency when it fires.
 

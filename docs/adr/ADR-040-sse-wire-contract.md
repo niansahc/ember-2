@@ -16,6 +16,9 @@
   new event type and no new field, so the contract version stays 3 and the UI
   parser is unchanged: it renders `message` and never reads `code`
   (`ember-2-ui/src/api/ember.js`, error-frame branch).
+- v3 note (2026-12-24, ADR-019 amendment) -- `verifying` and `refining` are not
+  currently sent: the model check they reported on is gone. Both values stay in
+  the contract, so the contract version stays 3 and the UI is unchanged.
 - v1 (2026-06-13) -- initial freeze of the current wire format (issue #93 PR (a)).
 - v2 (2026-07-18) -- B-SSE-001 resolution: status moved from a Family-1
   `choices[0].delta.status` chunk to a top-level typed frame
@@ -63,9 +66,10 @@ below.)
 
 - **status** -- `{"type": "status", "content": "<value>"}`. The value is one of
   exactly: `searching`, `review_pending`, `review_complete`, `verifying`,
-  `refining`. (`searching`/`verifying`/`refining` are emitted by
-  `openai_adapter`; `review_pending`/`review_complete` are `StatusSignal` names
-  from `src/llm/adapter.py`, the ADR-036 review signals.) The phase is carried
+  `refining`. (`verifying` and `refining` are not currently sent.
+  `searching` is emitted by `openai_adapter`;
+  `review_pending`/`review_complete` are `StatusSignal` names from
+  `src/llm/adapter.py`, the ADR-036 review signals.) The phase is carried
   in `content` -- the field the UI parser reads. Emitted by `sse_status()`.
 - **web sources** -- `{"type": "sources", "sources": [{"title": "<str>", "url": "<str>"}, ...]}`
 - **vault sources** -- `{"type": "vault_sources", "sources": [{"type": "<state|conversation|...>", "timestamp": "<iso>", "summary": "<str>"}, ...]}`

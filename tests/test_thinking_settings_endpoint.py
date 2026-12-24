@@ -55,7 +55,6 @@ def _chat_kwargs(client, *, stream: bool) -> dict:
     response = _post_chat(client, stream=stream, extra_patches=(
         patch.object(oa.llm_adapter, "generate_response_iter", side_effect=fake_iter),
         patch.object(oa.llm_adapter, "generate_response", side_effect=fake_generate),
-        patch("src.safety.grounding_check.run_grounding_check", return_value=(True, None)),
     ))
     assert response.status_code == 200
     return seen

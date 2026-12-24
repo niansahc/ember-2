@@ -48,8 +48,7 @@ def enabled() -> bool:
 
 def ollama_version(host: str) -> str:
     """The Ollama server version at `host`, or "unknown". A blocking GET on
-    a cache miss: async callers look it up off the event loop and pass it to
-    OllamaCall as `version`.
+    a cache miss.
 
     Only a successful lookup is cached, so a server that was down at the
     first call is asked again on the next one.
@@ -125,12 +124,11 @@ class OllamaCall(_TimedCall):
     """
 
     def __init__(self, *, tag: str, step: str, request: dict,
-                 host: str | None = None, version: str | None = None) -> None:
+                 host: str | None = None) -> None:
         self.tag = tag
         self.step = step
         self.request = request
         self.host = host
-        self.version = version
         self.response: Any = None
 
     def _log(self, outcome: str, ms: int, returned: bool) -> None:
@@ -149,7 +147,7 @@ class OllamaCall(_TimedCall):
             "done_reason=%s prompt_eval=%s eval=%s load_ms=%s total_ms=%s ms=%d "
             "stream_clean=%s",
             self.tag, self.step.replace(" ", "_"), outcome,
-            self.version or ollama_version(host), host,
+            ollama_version(host), host,
             _flag(request.get("stream")), request.get("model"),
             options.get("num_ctx", "unset"), options.get("num_predict", "unset"),
             request["think"] if "think" in request else "unset",

@@ -84,7 +84,7 @@ Ember-2 is a private, evolving system that:
 ### 10. Vision Pipeline
 - Multi-modal input support for images — auto-triggers when image is attached, no user action required
 - Two-model architecture: vision preprocessor (qwen3-vl:8b) generates description, text primary (qwen3:8b) generates response through full pipeline
-- Vision descriptions injected as context, not raw model output — constitutional review, identity rules, and grounding check all apply
+- Vision descriptions injected as context, not raw model output — constitutional review and identity rules apply; the grounding lookup skips a reply to a message with an image (ADR-019)
 - See ADR-032 for architecture
 
 ### 11. Conversation Modes

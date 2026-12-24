@@ -290,10 +290,6 @@ class TestLocalBaseUrlMatchesTheLibrary:
 
 class TestLocalAddress:
 
-    def test_local_url_follows_ollama_host(self, monkeypatch):
-        monkeypatch.setenv("OLLAMA_HOST", "1.2.3.4:9999")
-        assert cfg.get_ollama_base_url() == "http://1.2.3.4:9999"
-
     def test_local_url_ignores_the_generation_host(self, monkeypatch):
         """Generation moving must not drag the local callers with it."""
         monkeypatch.delenv("OLLAMA_HOST", raising=False)

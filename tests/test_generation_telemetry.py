@@ -381,12 +381,12 @@ def _postgen_lines(caplog) -> dict[str, dict[str, str]]:
 def test_text_step_line_reports_lengths_and_termination(telemetry_on, caplog):
     with caplog.at_level("INFO", logger="ember.telemetry"):
         telemetry.log_text_step("coaching_filter", "One. Two " + REPLY_SENTINEL, "One. Two")
-        telemetry.log_text_step("grounding_revision", "abc", "One.")
+        telemetry.log_text_step("postgen_pipeline", "abc", "One.")
     lines = _postgen_lines(caplog)
     assert lines["coaching_filter"] == {
         "step": "coaching_filter", "before": str(len("One. Two " + REPLY_SENTINEL)),
         "after": "8", "ends_terminated": "false"}
-    assert lines["grounding_revision"]["ends_terminated"] == "true"
+    assert lines["postgen_pipeline"]["ends_terminated"] == "true"
     assert REPLY_SENTINEL not in caplog.text
 
 

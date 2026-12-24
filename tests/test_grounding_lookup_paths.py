@@ -19,15 +19,15 @@ import pytest
 from src.context.conversation_buffer import ConversationBufferStore
 from src.context.models import ContextItem
 from src.core.config import get_private_vault_path
+from src.llm.ask_first_validator import UNBACKED_OFFER_FALLBACK
 from src.llm.prompt_builder import PromptBuilder
 from src.llm.prompt_guardrail import _clone_packet
 from src.llm.refusal import RefusalText
 from src.state.models import StateItem
 from src.tasks.models import TaskItem
-from tests.conftest import synthetic_packet
+from tests.conftest import sse_events, synthetic_packet
 from tests.test_generation_failure_stream import (
     _content_frames,
-    _events,
     _post,
     _post_chat,
     _post_fast,
@@ -76,7 +76,7 @@ def _reply(client, text, *, stream, packet=None, extra=()):
     assert resp.status_code == 200
     if not stream:
         return resp.json()["choices"][0]["message"]["content"]
-    events = _events(resp.text)
+    events = sse_events(resp.text)
     assert "error" not in _types(events)
     return "".join(c for c in _content_frames(events) if c)
 
@@ -130,7 +130,7 @@ def test_the_fast_streaming_path_logs_too(client, entries):
         yield from (INVENTED[:20], INVENTED[20:])
 
     resp = _post_fast(client, _tokens)
-    assert "".join(c for c in _content_frames(_events(resp.text)) if c) == INVENTED
+    assert "".join(c for c in _content_frames(sse_events(resp.text)) if c) == INVENTED
     [entry] = entries()
     assert entry["flags_name_place"] == 1
 
@@ -155,6 +155,16 @@ def test_packet_items_are_evidence(client, entries, attr, item):
     [entry] = entries()
     assert entry["claims"] == 1
     assert entry["flags_name_place"] == entry["flags_number_date"] == 0
+
+
+def test_an_epoch_timestamp_dates_a_record(client, entries):
+    packet = synthetic_packet()
+    packet.memory_items = [ContextItem(
+        id="r1", content="Dave asked for the report.", source="s",
+        item_type="conversation", timestamp="1710496800.5")]  # 2024-03-15
+    _reply(client, "Your manager Dave wanted it on March 15.", stream=True, packet=packet)
+    _reply(client, "Your manager Dave wanted it on March 16.", stream=True, packet=packet)
+    assert [e["flags_number_date"] for e in entries()] == [0, 1]
 
 
 def test_web_results_are_not_evidence(client, entries):
@@ -212,6 +222,19 @@ def test_a_reply_replaced_by_fixed_text_is_not_counted(client, entries, stream):
     assert sent.startswith("I had trouble")
     [entry] = entries()
     assert (entry["skip"], entry["claims"]) == ("fixed_text", 0)
+
+
+@BOTH
+def test_a_reply_that_was_only_a_search_offer_is_not_counted(client, entries, stream):
+    """The guard removes the model's own offer and sends Ember's fixed line."""
+    offer = "Would you like me to search the web for that?"
+    # The coaching filter would remove some offers before the guard sees them.
+    unfiltered = (patch("src.llm.coaching_filter.filter_coaching_frame",
+                        side_effect=lambda reply, *_: reply),)
+    assert _reply(client, offer, stream=stream, extra=unfiltered) == UNBACKED_OFFER_FALLBACK
+    # Control: with a sentence of its own left, the reply is checked.
+    assert _reply(client, f"Start small. {offer}", stream=stream, extra=unfiltered) == "Start small."
+    assert [e["skip"] for e in entries()] == ["fixed_text", None]
 
 
 def test_a_reply_to_an_image_is_not_checked(client, entries):
@@ -318,7 +341,7 @@ def test_no_model_call_and_no_status_message(client, with_context):
         resp = _post_chat(client, packet=packet, extra_patches=(
             patch.object(oa.llm_adapter, "generate_response_iter",
                          return_value=iter(["Start small."])),))
-    statuses = [e["content"] for e in _events(resp.text)
+    statuses = [e["content"] for e in sse_events(resp.text)
                 if isinstance(e, dict) and e.get("type") == "status"]
     assert statuses == ["searching"]  # control: status messages still work
     assert calls == []

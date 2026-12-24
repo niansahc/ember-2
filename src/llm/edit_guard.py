@@ -46,7 +46,7 @@ def sentence_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _sentences(text: str) -> list[str]:
+def sentences(text: str) -> list[str]:
     """Whitespace-normalised, non-empty sentences of text."""
     out = []
     for start, end in sentence_spans(text):
@@ -62,8 +62,8 @@ def is_whole_sentence_removal(original: str, proposed: str) -> bool:
     Whitespace differences are ignored. An empty proposal (every sentence
     removed) counts as a whole-sentence removal.
     """
-    remaining = iter(_sentences(original))
-    return all(any(s == o for o in remaining) for s in _sentences(proposed))
+    remaining = iter(sentences(original))
+    return all(any(s == o for o in remaining) for s in sentences(proposed))
 
 
 def log_edit(action: str, step: str, reason: str, before: str, after: str) -> None:

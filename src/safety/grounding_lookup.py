@@ -21,7 +21,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from src.context.models import ContextPacket
-from src.llm.edit_guard import sentence_spans
+from src.core.timestamps import parse_vault_timestamp
+from src.llm.edit_guard import sentences as split_sentences
 
 logger = logging.getLogger("ember.grounding_lookup")
 
@@ -53,10 +54,6 @@ class LookupResult:
     attributed: int = 0
     # What editing would have done: none, remove, fixed_line, kept_dependent.
     edit: str = "none"
-
-    @property
-    def flags(self) -> int:
-        return self.name_place + self.number_date + self.attributed
 
 
 # --- vocabulary -------------------------------------------------------------------
@@ -96,6 +93,7 @@ _COUNTED = re.compile(
     r"\W+(?:\w+\W+){0,2}?(?:tasks?|items?|things?|projects?|reminders?|records?|notes?"
     r"|entries|conversations?|messages?|timers?|options?|steps?|ways?|questions?)\b", re.I)
 _YEARS = re.compile(r"\W+(?:years?|decades?)\b", re.I)
+_WORD_BEFORE = re.compile(r"([^\W\d_]+)\s$")
 
 _PAST = ("was were had did went ran got made came took wrote left bought met told said "
          "felt found gave held kept knew led lost paid saw sent slept spent spoke taught "
@@ -269,11 +267,12 @@ def _amounts(sentence: str) -> list[tuple[str, bool]]:
     amounts = []
     for raw, start, end in found:
         # "Python 3", "Step 2": part of a name.
-        before = re.search(r"([^\W\d_]+)\s$", sentence[:start])
+        # The window keeps a long line of numbers from being rescanned each time.
+        before = _WORD_BEFORE.search(sentence, max(0, start - 40), start)
         if before and before.group(1)[0].isupper() and before.group(1).lower() not in _CALENDAR:
             continue
-        if not _COUNTED.match(sentence[end:]):
-            amounts.append((raw, bool(_YEARS.match(sentence[end:]))))
+        if not _COUNTED.match(sentence, end):
+            amounts.append((raw, bool(_YEARS.match(sentence, end))))
     return amounts
 
 
@@ -300,9 +299,8 @@ def _edit_outcome(sentences: list[str], flagged: list[bool]) -> str:
 
 def look_up(reply: str, evidence: Evidence) -> LookupResult:
     """Check every sentence of reply against evidence. Counts only."""
-    text = _readable(reply)
-    sentences = [s for s in (text[a:b].strip() for a, b in sentence_spans(text)) if s]
-    index = _Index(evidence)
+    sentences = split_sentences(_readable(reply))
+    index = None  # built at the first claim; most replies make none
     result = LookupResult(sentences=len(sentences))
     flagged = []
     for sentence in sentences:
@@ -318,6 +316,7 @@ def look_up(reply: str, evidence: Evidence) -> LookupResult:
             flagged.append(False)
             continue
         result.claims += 1
+        index = index or _Index(evidence)
         bad_name = any(not index.has_name(name) for name in names)
         bad_number = any(not index.has_day(day) for day in days) or any(
             not index.has_number(raw) and not (years and index.has_year)
@@ -352,10 +351,9 @@ def gather_evidence(
     """The evidence one reply may rely on, from its context packet."""
     dates = [date.today()]
     for item in (*packet.memory_items, *packet.reflection_items, *packet.state_items):
-        try:
-            dates.append(date.fromisoformat(str(item.timestamp)[:10]))
-        except ValueError:
-            pass
+        written = parse_vault_timestamp(item.timestamp)
+        if written:
+            dates.append(written.date())
     return Evidence(
         records=[*(i.content for i in packet.memory_items if i.content),
                  *packet.lodestone_texts,
@@ -371,16 +369,16 @@ def gather_evidence(
 def check_reply(reply: str, gather: Callable[[], Evidence], skip: str | None) -> Check | None:
     """Look one reply up. `skip` names why a reply is not checked. None when
     the lookup failed: a failure never reaches the reply."""
+    if skip is not None:
+        return Check(skip, LookupResult(), dict.fromkeys(_SOURCES, 0), 0.0)
     start = time.perf_counter()
-    result, counts = LookupResult(), dict.fromkeys(_SOURCES, 0)
     try:
-        if skip is None:
-            evidence = gather()
-            counts = {name: len(getattr(evidence, name)) for name in _SOURCES}
-            result = look_up(reply, evidence)
+        evidence = gather()
+        result = look_up(reply, evidence)
     except Exception as exc:
         logger.warning("[GROUNDING] lookup failed: %s", type(exc).__name__)
         return None
+    counts = {name: len(getattr(evidence, name)) for name in _SOURCES}
     return Check(skip, result, counts, (time.perf_counter() - start) * 1000)
 
 

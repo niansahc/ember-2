@@ -2731,12 +2731,24 @@ def _complete_exchange(
         pending_guard=pending_guard,
     )
 
-    def _run_postgen(reply: str, review_refused: bool = False):
+    def _run_postgen(reply: str, review_refused: bool = False, emptied: bool = False):
         """run_post_gen_pipeline with the arguments every path passes, read
         at call time (src/llm/post_gen_pipeline.py). review_refused is the
         review's refuse_redirect outcome, read from the generated reply's
-        type before anything transformed it (src/llm/refusal.py)."""
+        type before anything transformed it (src/llm/refusal.py). emptied:
+        the coaching filter removed the whole reply and the caller filled it.
+
+        Also runs the watch-only grounding lookup (ADR-019 amendment) on the
+        text as the model's last step left it. It never changes the reply."""
         from src.llm.post_gen_pipeline import run_post_gen_pipeline
+        from src.safety import grounding_lookup
+        check = grounding_lookup.check_reply(
+            reply,
+            lambda: grounding_lookup.gather_evidence(
+                context_packet, project_name, _buffer.user_texts(),
+            ),
+            "refusal" if review_refused else "image" if _has_image else None,
+        )
         result = run_post_gen_pipeline(
             reply,
             review_refused=review_refused,
@@ -2758,33 +2770,11 @@ def _complete_exchange(
             web_search_reason=context_packet.web_search_reason,
         )
         telemetry.log_text_step("postgen_pipeline", reply, result.reply)
-        return result
-
-    # Watch-only grounding lookup (ADR-019 amendment). Every reply path checks
-    # the text after the last step where the model can write (the coaching
-    # filter) and logs after the final checks. The reply is never changed.
-    from src.safety import grounding_lookup
-
-    def _check_grounding(reply: str, review_refused: bool = False):
-        skip = "refusal" if review_refused else "image" if _has_image else None
-        return grounding_lookup.check_reply(
-            reply,
-            lambda: grounding_lookup.gather_evidence(
-                context_packet, project_name, list(_buffer.user_texts()),
-            ),
-            skip,
-        )
-
-    def _log_grounding(check, postgen, *, emptied: bool = False) -> None:
-        """emptied: a guard outside the pipeline replaced a blank reply."""
         grounding_lookup.log_check(
             check, intent=_intent_class, stream=bool(body.stream),
-            fixed_text=(
-                emptied or postgen.web_refusal_substituted
-                or postgen.vision_substituted or postgen.ask_first_substituted
-                or postgen.empty_fallback_fired
-            ),
+            fixed_text=emptied or result.replaced,
         )
+        return result
 
     # A search ran this turn (assembly, the confirm path or the backstop):
     # every one of them finishes before generation starts. Gates the
@@ -2902,7 +2892,7 @@ def _complete_exchange(
             return _emit_chunk(content=None, finish_reason="stop") + sse_done()
 
         if _STREAM_ALWAYS_GROUNDED:
-            # --- BUFFER-THEN-STREAM PATH (ADR-019) ---
+            # --- BUFFER-THEN-STREAM PATH (ADR-036) ---
             async def _stream_sse():
                 # Searching indicator, only on a turn that searched.
                 if _turn_searched:
@@ -2954,15 +2944,11 @@ def _complete_exchange(
                         full_reply, _intent_class, _is_conversational,
                     )
                     telemetry.log_text_step("coaching_filter", _before, full_reply)
-                _grounding = await _bound_off_loop(
-                    _turn_vault, _check_grounding, full_reply, _review_refused,
-                )
-                if not _review_refused:
                     # Post-coaching empty check - if coaching_filter
                     # stripped the entire response (e.g. short refusal
                     # matched a closing pattern), refill immediately.
-                    if not full_reply or not full_reply.strip():
-                        _emptied = True
+                    _emptied = not full_reply or not full_reply.strip()
+                    if _emptied:
                         _before = full_reply
                         full_reply = (
                             "I had trouble generating a response to that. "
@@ -2985,7 +2971,7 @@ def _complete_exchange(
                 # validated text.
                 _postgen = await _bound_off_loop(
                     _turn_vault, _run_postgen,
-                    full_reply, review_refused=_review_refused,
+                    full_reply, review_refused=_review_refused, emptied=_emptied,
                 )
                 full_reply = _postgen.reply
                 # When the post-gen pipeline substituted the response
@@ -3003,7 +2989,6 @@ def _complete_exchange(
                 # zeroed the response. UAT-015: blank responses must
                 # never reach the client.
                 if not full_reply or not full_reply.strip():
-                    _emptied = True
                     _before = full_reply
                     full_reply = (
                         "I had trouble generating a response to that. "
@@ -3012,10 +2997,6 @@ def _complete_exchange(
                     )
                     telemetry.log_text_step("final_empty_guard", _before, full_reply)
                     logger.warning("[EMPTY_GUARD] Final guard fired before re-stream")
-
-                await _bound_off_loop(
-                    _turn_vault, _log_grounding, _grounding, _postgen, emptied=_emptied,
-                )
 
                 # 3.8. Store the reply and the pending confirmation before any
                 # of the reply's text is sent (ADR-047, decision D). The text
@@ -3056,8 +3037,8 @@ def _complete_exchange(
             _sse_body = _stream_sse()
 
         else:
-            # --- FAST STREAMING PATH (non-grounding intents) ---
-            # Casual/social/activity queries: stream tokens as they arrive.
+            # --- FAST STREAMING PATH (tests only; see _STREAM_ALWAYS_GROUNDED) ---
+            # Streams tokens as they arrive.
             # ThinkBlockFilter suppresses <think>...</think> blocks from
             # qwen3's reasoning output before the chunks reach the client.
             def _stream_sse():
@@ -3082,7 +3063,6 @@ def _complete_exchange(
                 # to memory so retrieval doesn't resurface coaching patterns.
                 from src.llm.coaching_filter import filter_coaching_frame
                 full_reply = filter_coaching_frame(full_reply, _intent_class, _is_conversational)
-                _grounding = _check_grounding(full_reply)
                 # B-MEM-005 / S1: commit pending hedge marks now that the
                 # response is finalized. In the fast path the client has
                 # already seen the raw stream, but the hedge accounting still
@@ -3094,7 +3074,6 @@ def _complete_exchange(
                 # replies don't re-emerge on retrieval.
                 _postgen = _run_postgen(full_reply)
                 full_reply = _postgen.reply
-                _log_grounding(_grounding, _postgen)
 
                 # Store before [DONE] (ADR-047). Partial tokens are never
                 # stored: a raise or disconnect mid-stream skips this line.
@@ -3154,7 +3133,6 @@ def _complete_exchange(
         _before = reply
         reply = _filter_cf(reply, _intent_class, _is_conversational)
         telemetry.log_text_step("coaching_filter", _before, reply)
-    _grounding_ns = _check_grounding(reply, _review_refused_ns)
 
     # B-MEM-005 / S1: response is finalized - commit pending hedge marks now.
     llm_adapter.commit_pending_hedge(session_id, _turn_vault)
@@ -3163,7 +3141,6 @@ def _complete_exchange(
     # Non-streaming path: runs before final JSONResponse return.
     _postgen_ns = _run_postgen(reply, review_refused=_review_refused_ns)
     reply = _postgen_ns.reply
-    _log_grounding(_grounding_ns, _postgen_ns)
     if _postgen_ns.ask_first_substituted or _postgen_ns.web_refusal_substituted:
         used_vault = False
         vault_sources = []

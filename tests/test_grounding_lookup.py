@@ -20,7 +20,10 @@ NOW = date(2026, 3, 18)  # a Wednesday
 
 def _flags(reply, *user_turns, dates=(NOW,)):
     """(name_place, number_date, attributed) flags."""
-    result = look_up(reply, Evidence(user_turns=list(user_turns), dates=list(dates)))
+    return _kinds(look_up(reply, Evidence(user_turns=list(user_turns), dates=list(dates))))
+
+
+def _kinds(result):
     return result.name_place, result.number_date, result.attributed
 
 
@@ -56,9 +59,10 @@ def test_each_evidence_source_supports_a_claim(source):
     text = ["Dave asked for the report by the 14th."]
     result = look_up(SUPPORTED, Evidence(dates=[NOW], **{source: text}))
     assert result.claims == 1  # it was checked
-    assert result.flags == 0
+    assert _kinds(result) == (0, 0, 0)
     # Control: with other text in the same source it is flagged.
-    assert look_up(SUPPORTED, Evidence(dates=[NOW], **{source: ["Something else."]})).flags == 2
+    other = Evidence(dates=[NOW], **{source: ["Something else."]})
+    assert _kinds(look_up(SUPPORTED, other)) == (1, 1, 0)
 
 
 @pytest.mark.parametrize("reply, evidence", [
@@ -78,7 +82,7 @@ def test_each_evidence_source_supports_a_claim(source):
 def test_a_paraphrase_of_the_evidence_passes(reply, evidence):
     result = look_up(reply, Evidence(user_turns=[evidence], dates=[NOW]))
     assert result.claims == 1  # it was checked, not skipped
-    assert result.flags == 0
+    assert _kinds(result) == (0, 0, 0)
 
 
 def test_a_record_date_supports_a_date():
@@ -90,6 +94,12 @@ def test_a_record_date_supports_a_date():
 def test_a_count_of_items_passes():
     assert _flags("You have 3 open tasks.", "hello") == (0, 0, 0)
     assert _flags("You have 3 sisters.", "hello") == (0, 1, 0)  # control
+
+
+def test_a_number_in_a_name_passes_in_bold_too():
+    assert _flags("You used Python 3 there.", "I used Python") == (0, 0, 0)
+    assert _flags("You used **Python** 3 there.", "I used Python") == (0, 0, 0)
+    assert _flags("You used **it** 3 times.", "I used Python") == (0, 1, 0)  # control
 
 
 # --- text that is not a personal claim ------------------------------------------
@@ -141,7 +151,7 @@ def test_sentences_and_claims_are_counted():
 
 def test_an_empty_reply_has_nothing_to_check():
     result = look_up("", Evidence(user_turns=["hello"]))
-    assert (result.sentences, result.claims, result.flags, result.edit) == (0, 0, 0, "none")
+    assert (result.sentences, result.claims, _kinds(result), result.edit) == (0, 0, (0, 0, 0), "none")
 
 
 # --- what editing would have done -------------------------------------------------

@@ -61,6 +61,7 @@ from src.llm.ask_first_validator import (
     REPEAT_SEARCH_OFFER,
     RETRY_OFFER_RESPONSE,
     SCRIPTED_ASK_FIRST_RESPONSE,
+    UNBACKED_OFFER_FALLBACK,
     remove_unbacked_offers,
 )
 from src.tools.web_search import NO_REPEAT_OFFER_REASONS
@@ -111,6 +112,15 @@ class PostGenResult:
     kept_urls: list[str] = field(default_factory=list)
     # The code's search offer on this exchange, if it made one.
     code_offer: CodeOffer | None = None
+    # The model wrote nothing but a search offer, which step 5 removed.
+    offer_fallback_fired: bool = False
+
+    @property
+    def replaced(self) -> bool:
+        """True when the user sees Ember's fixed text instead of the model's."""
+        return (self.web_refusal_substituted or self.vision_substituted
+                or self.ask_first_substituted or self.empty_fallback_fired
+                or self.offer_fallback_fired)
 
 
 def run_post_gen_pipeline(
@@ -149,6 +159,7 @@ def run_post_gen_pipeline(
     vision_substituted = False
     ask_first_substituted = False
     empty_fallback_fired = False
+    offer_fallback_fired = False
 
     allowlist: list[str] = []
     if web_items:
@@ -221,6 +232,7 @@ def run_post_gen_pipeline(
     if code_offer is None and not is_refusal:
         reply, removed = remove_unbacked_offers(reply)
         if removed:
+            offer_fallback_fired = reply == UNBACKED_OFFER_FALLBACK
             logger.info("[POSTGEN] removed %d unbacked search offer(s)", removed)
 
     if not reply or not reply.strip():
@@ -286,4 +298,5 @@ def run_post_gen_pipeline(
         stripped_urls=stripped_urls,
         kept_urls=kept_urls,
         code_offer=code_offer,
+        offer_fallback_fired=offer_fallback_fired,
     )

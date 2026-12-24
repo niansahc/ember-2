@@ -6,7 +6,7 @@ The constitutional review's refusal, as the chat path receives it.
 When the review decides refuse_redirect, LLMAdapter returns the refusal as a
 RefusalText: a str whose type is the review's outcome. The chat path reads
 the type once, straight after generation (is_review_refusal), and passes the
-answer on as a flag: the coaching-filter skip, the grounding revision skip
+answer on as a flag: the coaching-filter skip, the grounding lookup skip
 and the post-gen pipeline all act on that flag, never on the wording. A
 refusal is never rewritten, replaced by a search offer, or followed by a
 pending confirmation (CLAUDE.md implementation standard 2, ADR-048).

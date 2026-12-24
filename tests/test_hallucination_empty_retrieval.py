@@ -2,19 +2,9 @@
 
 UAT failure: user asked "what are my top three personal goals?" with zero
 goal records in vault. Ember returned three fabricated goals attributed to
-memory. Two-layer fix:
-
-  1. prompt_builder.py — empty memory_items emits an explicit ZERO confidence
-     block instead of a passive instruction. Gives the model an epistemic
-     anchor to refuse fabrication.
-
-  2. openai_adapter.py — when _retrieved_context is empty, the grounding
-     check short-circuits to is_grounded=False rather than calling qwen3:8b
-     with empty context (which fails open on parse errors).
-
-This file exercises layer 1 directly. Layer 2 is integration code that
-requires a running Ollama; it's covered by the live verification step in
-the plan, not by unit tests.
+memory. The fix tested here: with empty memory_items, prompt_builder.py emits
+an explicit ZERO confidence block instead of a passive instruction. It gives
+the model an epistemic anchor to refuse fabrication.
 """
 from __future__ import annotations
 
@@ -66,44 +56,6 @@ def test_zero_block_explicitly_forbids_vault_attribution() -> None:
     body = section.lower()
     assert "do not fabricate" in body
     assert "memory" in body
-
-
-# ---------------------------------------------------------------------------
-# S8: should_short_circuit_grounding helper — verifies the wiring decision
-# without requiring a live Ollama instance. The helper is called from
-# openai_adapter.py to decide whether to skip the grounding LLM call entirely.
-# ---------------------------------------------------------------------------
-
-
-def test_short_circuit_helper_fires_on_empty_string() -> None:
-    from src.safety.grounding_check import should_short_circuit_grounding
-    assert should_short_circuit_grounding("") is True
-
-
-def test_short_circuit_helper_fires_on_whitespace_only() -> None:
-    from src.safety.grounding_check import should_short_circuit_grounding
-    assert should_short_circuit_grounding("   ") is True
-    assert should_short_circuit_grounding("\n\t  \n") is True
-
-
-def test_short_circuit_helper_does_not_fire_on_real_content() -> None:
-    from src.safety.grounding_check import should_short_circuit_grounding
-    assert should_short_circuit_grounding("a vault record") is False
-    assert should_short_circuit_grounding("  padded content  ") is False
-
-
-def test_openai_adapter_imports_and_uses_short_circuit_helper() -> None:
-    """Wiring guard: ensures the helper is actually wired into the streaming
-    path. If a future refactor inlines or removes the call, this catches it
-    before it ships."""
-    import inspect
-    from src.api import openai_adapter
-
-    src = inspect.getsource(openai_adapter)
-    assert "should_short_circuit_grounding" in src, (
-        "S8 wiring regression: openai_adapter.py no longer references "
-        "should_short_circuit_grounding — empty-context short-circuit may be lost."
-    )
 
 
 # ---------------------------------------------------------------------------

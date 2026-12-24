@@ -27,7 +27,7 @@ that cannot see a block.
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -154,14 +154,6 @@ def live_client(keyless_client, stall):
             patch("ollama.chat", side_effect=_mock_ollama_chat_for(stall)))
         stack.enter_context(
             patch("ollama.embed", return_value={"embeddings": [[0.0] * 768]}))
-        stack.enter_context(patch(
-            "src.safety.grounding_check.run_grounding_check",
-            new=AsyncMock(return_value=(True, None))))
-        # The empty test vault short-circuits grounding straight into the
-        # revision pass, which would otherwise make a real HTTP call.
-        stack.enter_context(patch(
-            "src.safety.grounding_check.run_revision_pass",
-            new=AsyncMock(side_effect=lambda response, *_a, **_k: response)))
         # An empty test vault would otherwise start onboarding, which
         # answers before generation and never reaches the stalled step.
         onboarding = stack.enter_context(

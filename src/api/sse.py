@@ -86,8 +86,9 @@ def sse_status(value: str) -> str:
 
     A top-level typed frame (ADR-040 contract v2, B-SSE-001), sibling of the
     sources / vault_sources frames. `value` is one of exactly: searching,
-    review_pending, review_complete, verifying, refining. The phase is carried
-    in `content` -- the field the UI parser reads.
+    review_pending, review_complete, verifying, refining. The last two are not
+    currently sent (ADR-040). The phase is carried in `content` -- the field
+    the UI parser reads.
     """
     return "data: " + json.dumps({"type": "status", "content": value}) + "\n\n"
 

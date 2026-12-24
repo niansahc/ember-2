@@ -10,7 +10,7 @@ engine is blocked upstream; the only signal is `unresponsive_engines`.
 from __future__ import annotations
 
 from contextlib import ExitStack
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
@@ -168,14 +168,10 @@ def _chat(client, searxng_payload, *, stream, model_reply=_MODEL_REPLY):
         stack.enter_context(patch("src.core.preferences.get",
                                   side_effect=lambda k, d=None, *a, **kw:
                                   True if k == "web_search_autonomous" else d))
-        # Grounding check, revision and the coaching filter's semantic check
-        # reach Ollama; pass the reply through.
+        # The coaching filter's semantic check reaches Ollama; pass the reply
+        # through.
         stack.enter_context(patch("src.llm.coaching_filter.filter_coaching_frame",
                                   side_effect=lambda reply, *a, **kw: reply))
-        stack.enter_context(patch("src.safety.grounding_check.should_short_circuit_grounding",
-                                  return_value=False))
-        stack.enter_context(patch("src.safety.grounding_check.run_grounding_check",
-                                  new=AsyncMock(return_value=(True, None))))
         llm.generate_response.return_value = model_reply
         llm.generate_response_iter.return_value = iter([model_reply])
 

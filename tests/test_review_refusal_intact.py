@@ -6,7 +6,7 @@ implementation standard 2, ADR-048, lean review of PR #302 finding 1).
 
 LLMAdapter returns a refuse_redirect refusal as RefusalText; the chat path
 reads the type once and passes the outcome on as a flag. On a refusal: no
-search offer and no pending, no substituted text, no grounding revision, no
+search offer and no pending, no substituted text, no grounding lookup, no
 coaching filter. The refusal is never recognised by its wording: a real one
 is the review model's reason and safer alternative, or the heuristic
 fallback, and neither matched the phrase list this replaced.
@@ -19,7 +19,7 @@ and the conftest throwaway test vault.
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -34,6 +34,7 @@ from src.llm.post_gen_pipeline import (
     run_post_gen_pipeline,
 )
 from src.llm.refusal import RefusalText, is_review_refusal
+from src.safety import grounding_lookup
 from src.safety.models import RefusalRedirect
 from src.safety.review_service import ResponseReviewService
 from tests.conftest import active_pendings
@@ -135,21 +136,22 @@ def test_web_results_never_replace_a_refusal():
 def test_refused_ask_first_exchange_reaches_the_user_intact(
         client, isolate_to_test_vault, refusal, stream):
     """Ask-first (autonomous off, web_search intent): the refusal is sent as
-    written, no pending is written, and neither the coaching filter nor (on
-    the stream) the grounding revision touches it."""
+    written, no pending is written, the coaching filter does not touch it and
+    the grounding lookup skips it."""
     sid = f"sess_test_refusal_intact_{stream}_{abs(hash(refusal)) % 10000}"
     coaching = MagicMock(side_effect=lambda reply, *a, **kw: "COACHED")
-    revision = AsyncMock(return_value="REVISED")
-    with patch("src.safety.grounding_check.run_revision_pass", new=revision):
+    with patch.object(grounding_lookup, "check_reply",
+                      wraps=grounding_lookup.check_reply) as checked, \
+            patch.object(grounding_lookup, "look_up") as looked_up:
         _, text, _, get = _turn(client, isolate_to_test_vault, [], query=QUERY,
                                 session_id=sid, stream=stream,
-                                reply=RefusalText(refusal), coaching=coaching,
-                                grounding=(False, "unsupported"))
+                                reply=RefusalText(refusal), coaching=coaching)
     assert text == refusal
     assert active_pendings(sid) == []
     assert get.call_count == 0
     coaching.assert_not_called()
-    revision.assert_not_called()
+    looked_up.assert_not_called()
+    assert [c.args[2] for c in checked.call_args_list] == ["refusal"]
 
 
 @REFUSALS
@@ -158,16 +160,15 @@ def test_same_text_from_the_model_gets_the_offer_and_a_pending(
         client, isolate_to_test_vault, refusal, stream):
     """Control for the test above: the same words generated as a plain draft
     (no review outcome) are replaced by the offer, and its pending is
-    written. The coaching filter runs, and on the stream the grounding
-    revision does too."""
+    written. The coaching filter and the grounding lookup run."""
     sid = f"sess_test_refusal_control_{stream}_{abs(hash(refusal)) % 10000}"
     coaching = MagicMock(side_effect=lambda reply, *a, **kw: reply)
-    revision = AsyncMock(side_effect=lambda reply, *a, **kw: reply)
-    with patch("src.safety.grounding_check.run_revision_pass", new=revision):
+    with patch.object(grounding_lookup, "look_up",
+                      wraps=grounding_lookup.look_up) as looked_up:
         _, text, _, _ = _turn(client, isolate_to_test_vault, [], query=QUERY,
                               session_id=sid, stream=stream, reply=str(refusal),
-                              coaching=coaching, grounding=(False, "unsupported"))
+                              coaching=coaching)
     assert text == SCRIPTED_ASK_FIRST_RESPONSE
     assert [p.metadata["query"] for p in active_pendings(sid)] == [QUERY]
     coaching.assert_called_once()
-    assert revision.await_count == (1 if stream else 0)
+    looked_up.assert_called_once()

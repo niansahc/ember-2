@@ -444,7 +444,7 @@ def _spawn_deviation_detection(
     """Start the one deviation-detection run for an exchange (ADR-026, #164).
 
     Called right after the reply is stored, on every path, with the stored
-    text. On the grounded path that is after grounding and before streaming,
+    text. On the buffered path that is after every check and before streaming,
     where ADR-026 places it, and the text scored is exactly the assistant turn
     in the vault. Async, no latency impact.
     """
@@ -2191,6 +2191,10 @@ def _complete_exchange(
     """
     _exchange = exchange
     _turn_vault = exchange.vault
+    # What the user sent is evidence for the grounding lookup (ADR-019
+    # amendment), on this turn and later ones.
+    _buffer = llm_adapter.conversation_buffer_for(gen_ctx.session_id, _turn_vault)
+    _buffer.record_user_text(gen_ctx.user_turn_text)
 
     def _abort_exchange(outcome: str, reason: str | None) -> None:
         """End the exchange unanswered: put back what it consumed, then
@@ -2461,20 +2465,6 @@ def _complete_exchange(
     # autonomous backstop below.
     if _has_image and _intent_class == "web_search":
         logger.info("[VISION_GATE] suppressed web_search: image present")
-
-    # Build retrieved context string for grounding check.
-    # S2: include state_items and reflection_items in addition to memory_items.
-    # If a response was grounded by state or reflection records, joining only
-    # memory_items would leave _retrieved_context empty and trigger the
-    # B-QUAL-004 short-circuit unnecessarily, forcing a revision pass on a
-    # response that did have valid context.
-    _retrieved_items: list = []
-    for _attr in ("memory_items", "state_items", "reflection_items"):
-        _retrieved_items.extend(getattr(context_packet, _attr, None) or [])
-    _retrieved_context = "\n".join(
-        item.content for item in _retrieved_items
-        if hasattr(item, "content") and item.content
-    )
 
     # --- KNOWLEDGE-GAP INJECTION ---
     # When the relevance gate has stripped vault content (memory_items is
@@ -2770,6 +2760,32 @@ def _complete_exchange(
         telemetry.log_text_step("postgen_pipeline", reply, result.reply)
         return result
 
+    # Watch-only grounding lookup (ADR-019 amendment). Every reply path checks
+    # the text after the last step where the model can write (the coaching
+    # filter) and logs after the final checks. The reply is never changed.
+    from src.safety import grounding_lookup
+
+    def _check_grounding(reply: str, review_refused: bool = False):
+        skip = "refusal" if review_refused else "image" if _has_image else None
+        return grounding_lookup.check_reply(
+            reply,
+            lambda: grounding_lookup.gather_evidence(
+                context_packet, project_name, list(_buffer.user_texts()),
+            ),
+            skip,
+        )
+
+    def _log_grounding(check, postgen, *, emptied: bool = False) -> None:
+        """emptied: a guard outside the pipeline replaced a blank reply."""
+        grounding_lookup.log_check(
+            check, intent=_intent_class, stream=bool(body.stream),
+            fixed_text=(
+                emptied or postgen.web_refusal_substituted
+                or postgen.vision_substituted or postgen.ask_first_substituted
+                or postgen.empty_fallback_fired
+            ),
+        )
+
     # A search ran this turn (assembly, the confirm path or the backstop):
     # every one of them finishes before generation starts. Gates the
     # "searching" status frame, so an ask-first permission turn, which does
@@ -2802,14 +2818,6 @@ def _complete_exchange(
         # One id for the whole exchange (ADR-042, ADR-047): the response id
         # the client receives is the exchange id its records carry.
         completion_id = gen_ctx.completion_id
-
-        from src.safety.grounding_check import (
-            should_check_grounding,
-            run_grounding_check,
-            should_short_circuit_grounding,
-            run_revision_pass,
-            log_grounding_outcome,
-        )
 
         # All streaming routes through the grounded (buffer-then-stream) path
         # so post-gen validators always run BEFORE the user sees the first
@@ -2929,50 +2937,15 @@ def _complete_exchange(
                 # The review's refuse_redirect outcome, read from the reply's
                 # type before any step below transforms the text. A refusal
                 # is never rewritten (CLAUDE.md implementation standard 2):
-                # no grounding revision, no coaching filter, no substitution
-                # or offer in the post-gen pipeline.
+                # no coaching filter, no substitution or offer in the post-gen
+                # pipeline.
                 _review_refused = is_review_refusal(full_reply)
 
-                # 3. Grounding check. Skipped on a refusal: the revision pass
-                # would rewrite it.
-                if _review_refused:
-                    logger.info("[GROUNDING] skipped: constitutional refusal")
-                else:
-                    yield _status_event("verifying")
-                    # B-QUAL-004: short-circuit on empty context. Helper lives
-                    # in grounding_check.py for unit-testable wiring; rationale
-                    # documented there.
-                    if should_short_circuit_grounding(_retrieved_context):
-                        is_grounded = False
-                        unsupported = "no retrieved context to verify claims against"
-                        logger.warning(
-                            "[GROUNDING] empty_context_short_circuit intent=%s",
-                            _intent_class,
-                        )
-                    else:
-                        is_grounded, unsupported = await run_grounding_check(
-                            full_reply, _retrieved_context,
-                        )
-
-                    log_grounding_outcome(
-                        intent_class=_intent_class,
-                        triggered=True,
-                        grounded=is_grounded,
-                        revision_triggered=not is_grounded,
-                    )
-
-                    if not is_grounded:
-                        yield _status_event("refining")
-                        _before = full_reply
-                        full_reply = await run_revision_pass(
-                            full_reply, unsupported or "",
-                        )
-                        telemetry.log_text_step("grounding_revision", _before, full_reply)
-
-                # 3.6. Coaching-frame filter - post-generation, pre-stream.
+                # 3. Coaching-frame filter - post-generation, pre-stream.
                 # Skipped on a constitutional refusal: short refusals like
                 # "I can't help with that." match coaching-closing patterns
                 # and get deleted, producing a blank response.
+                _emptied = False
                 if not _review_refused:
                     from src.llm.coaching_filter import filter_coaching_frame
                     _before = full_reply
@@ -2981,10 +2954,15 @@ def _complete_exchange(
                         full_reply, _intent_class, _is_conversational,
                     )
                     telemetry.log_text_step("coaching_filter", _before, full_reply)
+                _grounding = await _bound_off_loop(
+                    _turn_vault, _check_grounding, full_reply, _review_refused,
+                )
+                if not _review_refused:
                     # Post-coaching empty check - if coaching_filter
                     # stripped the entire response (e.g. short refusal
                     # matched a closing pattern), refill immediately.
                     if not full_reply or not full_reply.strip():
+                        _emptied = True
                         _before = full_reply
                         full_reply = (
                             "I had trouble generating a response to that. "
@@ -3025,6 +3003,7 @@ def _complete_exchange(
                 # zeroed the response. UAT-015: blank responses must
                 # never reach the client.
                 if not full_reply or not full_reply.strip():
+                    _emptied = True
                     _before = full_reply
                     full_reply = (
                         "I had trouble generating a response to that. "
@@ -3033,6 +3012,10 @@ def _complete_exchange(
                     )
                     telemetry.log_text_step("final_empty_guard", _before, full_reply)
                     logger.warning("[EMPTY_GUARD] Final guard fired before re-stream")
+
+                await _bound_off_loop(
+                    _turn_vault, _log_grounding, _grounding, _postgen, emptied=_emptied,
+                )
 
                 # 3.8. Store the reply and the pending confirmation before any
                 # of the reply's text is sent (ADR-047, decision D). The text
@@ -3099,6 +3082,7 @@ def _complete_exchange(
                 # to memory so retrieval doesn't resurface coaching patterns.
                 from src.llm.coaching_filter import filter_coaching_frame
                 full_reply = filter_coaching_frame(full_reply, _intent_class, _is_conversational)
+                _grounding = _check_grounding(full_reply)
                 # B-MEM-005 / S1: commit pending hedge marks now that the
                 # response is finalized. In the fast path the client has
                 # already seen the raw stream, but the hedge accounting still
@@ -3110,6 +3094,7 @@ def _complete_exchange(
                 # replies don't re-emerge on retrieval.
                 _postgen = _run_postgen(full_reply)
                 full_reply = _postgen.reply
+                _log_grounding(_grounding, _postgen)
 
                 # Store before [DONE] (ADR-047). Partial tokens are never
                 # stored: a raise or disconnect mid-stream skips this line.
@@ -3169,6 +3154,7 @@ def _complete_exchange(
         _before = reply
         reply = _filter_cf(reply, _intent_class, _is_conversational)
         telemetry.log_text_step("coaching_filter", _before, reply)
+    _grounding_ns = _check_grounding(reply, _review_refused_ns)
 
     # B-MEM-005 / S1: response is finalized - commit pending hedge marks now.
     llm_adapter.commit_pending_hedge(session_id, _turn_vault)
@@ -3177,6 +3163,7 @@ def _complete_exchange(
     # Non-streaming path: runs before final JSONResponse return.
     _postgen_ns = _run_postgen(reply, review_refused=_review_refused_ns)
     reply = _postgen_ns.reply
+    _log_grounding(_grounding_ns, _postgen_ns)
     if _postgen_ns.ask_first_substituted or _postgen_ns.web_refusal_substituted:
         used_vault = False
         vault_sources = []

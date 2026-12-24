@@ -3,10 +3,9 @@ tests/test_log_filename_collisions.py
 
 Per-event log files named by the clock must not overwrite each other.
 
-grounding_check, self_narrative_check, coaching_filter and
-SafetyReviewLogger each write one JSON file per event, named by the
-second. Two events in the same second got the same name and the second
-write_text() replaced the first entry. grounding_check and
+self_narrative_check, coaching_filter and SafetyReviewLogger each write one
+JSON file per event, named by the second. Two events in the same second got
+the same name and the second write_text() replaced the first entry.
 self_narrative_check also formatted local time with a "Z" (UTC) suffix.
 Each writer now names files from a UTC UniqueTimestampSource, which
 advances one second past the clock instead of repeating a value.
@@ -25,7 +24,6 @@ import pytest
 
 import src.core.timestamps as timestamps_mod
 import src.llm.coaching_filter as coaching_filter
-import src.safety.grounding_check as grounding_check
 import src.safety.self_narrative_check as self_narrative_check
 from src.context.models import ContextPacket
 from src.core.timestamps import LOG_FILENAME_FORMAT, utc_log_timestamp_source
@@ -63,10 +61,9 @@ class _FrozenClock:
 def frozen_clock(monkeypatch):
     clock = _FrozenClock()
     monkeypatch.setattr(timestamps_mod, "datetime", clock)
-    # Writers that still read the clock directly (payload fields) see the
+    # A writer that still reads the clock directly (payload fields) sees the
     # same frozen instant.
-    for module in (grounding_check, self_narrative_check):
-        monkeypatch.setattr(module, "datetime", clock)
+    monkeypatch.setattr(self_narrative_check, "datetime", clock)
     return clock
 
 
@@ -78,17 +75,6 @@ def frozen_clock(monkeypatch):
 
 def _fresh_source(monkeypatch, module) -> None:
     monkeypatch.setattr(module, "_log_timestamps", utc_log_timestamp_source())
-
-
-def _grounding(monkeypatch, tmp_path):
-    monkeypatch.setattr(grounding_check, "_LOG_DIR", tmp_path)
-    _fresh_source(monkeypatch, grounding_check)
-    return lambda: grounding_check.log_grounding_outcome(
-        intent_class="factual_recall",
-        triggered=True,
-        grounded=True,
-        revision_triggered=False,
-    )
 
 
 def _self_narrative(monkeypatch, tmp_path):
@@ -127,7 +113,6 @@ def _review(monkeypatch, tmp_path):
 
 
 WRITERS = [
-    pytest.param(_grounding, "-grounding", id="grounding_check"),
     pytest.param(_self_narrative, "-self_narrative", id="self_narrative_check"),
     pytest.param(_coaching, "", id="coaching_filter"),
     pytest.param(_review, "", id="review_logger"),

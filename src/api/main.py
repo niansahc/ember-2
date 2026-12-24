@@ -664,6 +664,9 @@ def delete_conversation_endpoint(session_id: str):
     if result is None:
         raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
 
+    # The reflection above holds its own copy of the turns.
+    llm_adapter.drop_conversation(session_id, _request_vault)
+
     # Task #9: cascade soft-delete to derived artifacts (state records,
     # session reflections, task records) written by background threads
     # during this conversation. Without this, auto-extracted state from a

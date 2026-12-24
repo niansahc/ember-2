@@ -250,10 +250,9 @@ class TestAuxiliaryModelIndependentOfGeneration:
 
 
 class TestLocalBaseUrlMatchesTheLibrary:
-    """get_ollama_base_url() exists only because grounding_check speaks raw
-    HTTP. If it drifts from the library's resolution, that caller silently
-    talks to a different instance than everything else -- the exact class of
-    bug this change is removing."""
+    """get_ollama_base_url() exists because the num_ctx rule and the telemetry
+    need the local address itself. If it drifts from the library's
+    resolution, they describe a different instance than the one in use."""
 
     @pytest.mark.parametrize(
         "host",
@@ -289,20 +288,14 @@ class TestLocalBaseUrlMatchesTheLibrary:
         assert cfg.get_ollama_base_url() == "http://127.0.0.1:11434"
 
 
-class TestGroundingCheckHasNoHardcodedHost:
-    """Grep guard, matching the convention in tests/test_eval_helpers.py."""
+class TestLocalAddress:
 
-    def test_no_localhost_literal(self):
-        source = _read_source("src", "safety", "grounding_check.py")
-        assert "localhost:11434" not in source
-        assert "get_ollama_base_url()" in source
-
-    def test_grounding_url_follows_ollama_host(self, monkeypatch):
+    def test_local_url_follows_ollama_host(self, monkeypatch):
         monkeypatch.setenv("OLLAMA_HOST", "1.2.3.4:9999")
         assert cfg.get_ollama_base_url() == "http://1.2.3.4:9999"
 
-    def test_grounding_ignores_the_generation_host(self, monkeypatch):
-        """Generation moving must not drag the grounding check with it."""
+    def test_local_url_ignores_the_generation_host(self, monkeypatch):
+        """Generation moving must not drag the local callers with it."""
         monkeypatch.delenv("OLLAMA_HOST", raising=False)
         monkeypatch.setenv("EMBER_GENERATION_OLLAMA_HOST", REMOTE)
         assert cfg.get_ollama_base_url() == "http://127.0.0.1:11434"

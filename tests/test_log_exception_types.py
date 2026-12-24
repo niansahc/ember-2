@@ -66,13 +66,12 @@ def test_lodestone_embedding_failure_logs_type_only(caplog):
 
 
 def test_grounding_outcome_log_failure_logs_type_only(caplog):
-    from src.safety import grounding_check
+    from src.safety import grounding_lookup
 
     with patch.object(Path, "mkdir", side_effect=PermissionError(SENTINEL)), \
          caplog.at_level(logging.INFO):
-        grounding_check.log_grounding_outcome(
-            intent_class="default", triggered=True, grounded=True, revision_triggered=False,
-        )
+        check = grounding_lookup.check_reply("Synthetic.", grounding_lookup.Evidence, None)
+        grounding_lookup.log_check(check, intent="default", stream=True, fixed_text=False)
 
     text = _messages(caplog)
     assert "PermissionError" in text  # control: the site logged

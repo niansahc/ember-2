@@ -107,6 +107,8 @@ Dating profile items collides with a shipped instruction. `_AUTHORITY_RULES_PROF
 
 ### 7. ADR-019 gains the supersession signal, by amendment
 
+> **Note (2026-12-24):** the grounding oracle and its prompt no longer exist. A code lookup replaced them (ADR-019 amendment of 2026-12-23). This decision must be reworked for the lookup before this ADR is accepted.
+
 The grounding oracle is given the supersession state of each retrieved record, and its prompt is extended to treat a superseded record as not supporting a present-tense claim.
 
 This is recorded as a numbered decision rather than a consequence because it changes another Accepted ADR's stated scope. ADR-019 explicitly excludes judging whether retrieved content is accurate (`ADR-019:40`). Extending it is right -- a grounding check cannot become temporally aware by reading evidence better; it needs a signal from the store -- but it is an amendment to ADR-019, not an application of it, and it is owed as part of this work.

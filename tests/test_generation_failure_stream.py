@@ -100,7 +100,6 @@ def _post(client, *, stream: bool, iter_side_effect=None, iter_items=None,
             side_effect=iter_side_effect, return_value=iter(iter_items or []),
         ),
         patch.object(oa.llm_adapter, "generate_response", return_value="A grounded reply."),
-        patch("src.safety.grounding_check.run_grounding_check", return_value=(True, None)),
         *extra,
     ))
 
@@ -197,7 +196,6 @@ def _post_real_adapter(client, committed: list):
     return _post_chat(client, packet=packet, extra_patches=(
         patch("ollama.chat", side_effect=_local_chat),
         patch("ollama.embed", return_value={"embeddings": [[0.0] * 768]}),
-        patch("src.safety.grounding_check.run_grounding_check", return_value=(True, None)),
     ))
 
 
@@ -358,13 +356,6 @@ OK = ["A grounded reply."]
 # Stage name -> (packet factory or None, patches that make the stage raise).
 # Built lazily per test: a patch object cannot be entered twice.
 GROUNDED_STAGES = {
-    "grounding": (None, lambda: (
-        patch("src.safety.grounding_check.run_grounding_check", side_effect=_boom_exc()),
-    )),
-    "revision": (None, lambda: (
-        patch("src.safety.grounding_check.run_grounding_check", return_value=(False, "claim")),
-        patch("src.safety.grounding_check.run_revision_pass", side_effect=_boom_exc()),
-    )),
     "coaching": (None, lambda: (
         patch("src.llm.coaching_filter.filter_coaching_frame", side_effect=_boom_exc()),
     )),
@@ -421,7 +412,6 @@ def test_review_stage_raise_emits_terminal_frames_once(client, monkeypatch):
     resp = _post_chat(client, extra_patches=(
         patch("ollama.chat", side_effect=_local_chat),
         patch("ollama.embed", return_value={"embeddings": [[0.0] * 768]}),
-        patch("src.safety.grounding_check.run_grounding_check", return_value=(True, None)),
         patch.object(oa.llm_adapter.policy_service, "evaluate_trigger", return_value=trigger),
         patch.object(oa.llm_adapter.policy_service, "get_active_principles", return_value=[]),
         patch.object(oa.llm_adapter.review_service, "review", review),
@@ -457,7 +447,6 @@ def test_post_terminal_raise_adds_no_frames(client, caplog):
     with caplog.at_level(logging.ERROR):
         resp = _post_chat(client, test_session=False, extra_patches=(
             patch.object(oa.llm_adapter, "generate_response_iter", return_value=iter(OK)),
-            patch("src.safety.grounding_check.run_grounding_check", return_value=(True, None)),
             *_post_terminal_raise(),
         ))
     _assert_completed_once(resp)

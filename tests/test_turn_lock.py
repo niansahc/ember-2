@@ -81,12 +81,6 @@ def env(keyless_client):
             "src.llm.coaching_filter.filter_coaching_frame",
             new=MagicMock(side_effect=lambda r, *a, **k: r)))
         stack.enter_context(patch(
-            "src.safety.grounding_check.should_short_circuit_grounding",
-            return_value=False))
-        stack.enter_context(patch(
-            "src.safety.grounding_check.run_grounding_check",
-            new=AsyncMock(return_value=(True, None))))
-        stack.enter_context(patch(
             "ollama.embed", return_value={"embeddings": [[0.0] * 768]}))
         with keyless_client as client:
             yield client, search, llm

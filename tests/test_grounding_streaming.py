@@ -1,39 +1,7 @@
 """
-Tests for buffer-then-stream with grounding check (ADR-019).
-
-Covers: intent-class triggering in streaming path, grounding check
-integration points, sources emission for web search.
+Tests for what the grounding lookup reads from a turn (ADR-019): the intent
+class it logs and the content of retrieved items.
 """
-
-from src.safety.grounding_check import should_check_grounding, GROUNDING_CHECK_INTENTS
-
-
-def test_grounding_triggered_for_factual_recall():
-    assert should_check_grounding("factual_recall")
-
-
-def test_grounding_triggered_for_web_search():
-    assert should_check_grounding("web_search")
-
-
-def test_grounding_triggered_for_status_state():
-    assert should_check_grounding("status_state")
-
-
-def test_grounding_not_triggered_for_default():
-    assert not should_check_grounding("default")
-
-
-def test_grounding_not_triggered_for_recent():
-    assert not should_check_grounding("recent")
-
-
-def test_grounding_not_triggered_for_activity():
-    assert not should_check_grounding("activity")
-
-
-def test_grounding_not_triggered_for_recent_activity():
-    assert not should_check_grounding("recent_activity")
 
 
 def test_classify_query_provides_intent_class():

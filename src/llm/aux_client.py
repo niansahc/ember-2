@@ -30,9 +30,7 @@ thermal limits, other GPU work or a slower disk. A capped call's budget is at
 least cap / floor + load (tests/test_aux_call_timeouts.py checks it).
 
 Not covered, by decision: the main answer generation (adapter.py) and the
-embedding calls (shared with ingest and write paths). The grounding check and
-revision pass (src/safety/grounding_check.py) speak raw async HTTP and carry
-their own timeouts.
+embedding calls (shared with ingest and write paths).
 
 Each caller sends num_ctx_for(model) (src/llm/context_size.py, ADR-051). A
 different value, or none, makes Ollama reload the model the chat call uses.

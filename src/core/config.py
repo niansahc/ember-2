@@ -494,7 +494,7 @@ def get_ember_generation_ollama_host() -> str | None:
 
     Generation only. Embeddings, vision, and the auxiliary LLM callers (intent
     classifier, coaching filter, prompt guardrail, reflection, state extractor,
-    deviation detector, grounding check) stay on the local instance.
+    deviation detector) stay on the local instance.
 
     That split is the point of this setting. The ollama package exposes one
     module-level client built at import, so OLLAMA_HOST moves every caller at
@@ -554,9 +554,7 @@ def get_ember_auxiliary_model() -> str:
     makes "always local, independent of generation" structural rather than
     a convention that only holds by accident of today's values.
 
-    Default "qwen3:8b" matches src/safety/grounding_check.py's existing
-    hardcoded local-safe default (the one caller in this class that was
-    already correct) and EMBER_MODEL's own .env.example default.
+    Default "qwen3:8b" matches EMBER_MODEL's own .env.example default.
     """
     return os.getenv("EMBER_AUXILIARY_MODEL") or "qwen3:8b"
 
@@ -569,8 +567,9 @@ def get_ollama_base_url() -> str:
 
     Mirrors the library's own resolution: OLLAMA_HOST when set, otherwise
     http://127.0.0.1:11434, filling in a missing scheme and a missing port.
-    Needed because src/safety/grounding_check.py speaks raw HTTP rather than
-    going through the package, so it cannot inherit that resolution for free.
+    Needed because src/llm/context_size.py and src/llm/generation_telemetry.py
+    use the address itself rather than going through the package, so they
+    cannot inherit that resolution for free.
     tests/test_generation_host.py pins this against the library's own parser so
     the two cannot drift.
     """

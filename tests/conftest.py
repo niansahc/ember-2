@@ -423,7 +423,7 @@ _LOG_DIR_MODULES = (
     "src.llm.coaching_filter",
     "src.llm.vision_service",
     "src.safety.deviation_detector",
-    "src.safety.grounding_check",
+    "src.safety.grounding_lookup",
     "src.safety.self_narrative_check",
     "src.tiering.tiering_service",
 )

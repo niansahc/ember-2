@@ -3086,20 +3086,20 @@ Research basis: Qwen2.5-7B is documented as "insensitive to all 162 personas tes
 
 # 46. Grounding Verification Layer
 
-**Status: Shipped v0.13.0.** See src/safety/grounding_check.py and ADR-019.
+**Status: Shipped v0.13.0 as a model check. Replaced by a watch-only code lookup (ADR-019 amendment, 2026-12-23).** See src/safety/grounding_lookup.py and ADR-019.
 
-A post-generation epistemic fidelity check, separate from constitutional review.
+A post-generation check of personal claims, separate from constitutional review.
 
 Constitutional review asks: is this response behaviorally appropriate?
-Grounding check asks: is this response factually grounded in what was retrieved?
+The grounding lookup asks: does the evidence support what this response says about the user?
 
-The check runs after generation and before streaming for factual_recall, status_state, reflective, and web_search intent classes. It uses a second lightweight Ollama call (num_predict=50, temperature=0) to ask YES/NO: does the response contain factual claims about the user not present in retrieved context?
+The lookup makes no model call. It finds sentences that make a personal claim and looks their names, places, dates and numbers up in the evidence: vault records, state, tasks, reflections and the user's own turns in the conversation. For "you told me" claims it looks for the main words. Web results, the history summary and Ember's own replies are not evidence. An unclear match passes.
 
-If YES: revision pass runs. If NO: response streams immediately.
+It runs on every reply, streaming and non-streaming, after the coaching filter and before the final post-generation checks. Three kinds of reply are skipped: constitutional refusals, fixed text written by Ember's code, and replies to a message with an image.
 
-Casual and social intent classes are exempt -- no personal factual claims at risk, no latency overhead.
+**Watch-only:** the lookup changes no reply. It writes one line of counts per reply to `logs/grounding/YYYY-MM-DD.log`: no reply text, names or IDs. Files are kept for 90 days. Switching it to editing is a separate approved change, after it passes a labelled set written by someone else (ADR-019).
 
-Research basis: Up to 57% of LLM citations are post-rationalized. Retrieval-side interventions cannot catch post-rationalization. A separate post-generation check is the only reliable mitigation. See ADR-019.
+The user's own turns are kept per conversation, in process only, up to 200,000 characters (`src/context/conversation_buffer.py`).
 
 ---
 
@@ -3107,11 +3107,9 @@ Research basis: Up to 57% of LLM citations are post-rationalized. Retrieval-side
 
 **Status: Shipped v0.13.0.**
 
-For grounding-check-triggered intent classes, the streaming pipeline switches from stream=True to stream=False. Full response is buffered, grounding check runs, verified response is re-streamed word-by-word via existing SSE infrastructure.
+Every streaming reply is buffered in full, checked, then re-streamed word by word via existing SSE infrastructure (ADR-036). The grounding lookup is one of the checks and never blocks or rewrites a reply.
 
-A typing indicator is emitted immediately so the user sees activity during buffering. Additional status events: "searching" when web search triggers, "verifying" when grounding check runs, "refining" if revision pass fires.
-
-Non-grounding intent classes (casual, activity, default) retain stream=True and existing fast streaming behavior. No latency overhead for casual queries.
+A typing indicator is emitted immediately so the user sees activity during buffering. Additional status events: "searching" when a web search ran, "review_pending" and "review_complete" around a constitutional review. "verifying" and "refining" are not currently sent (ADR-040).
 
 ---
 
@@ -3285,7 +3283,7 @@ Two-stage post-generation filter in `src/llm/coaching_filter.py`. Catches coachi
 
 - **Stage 1:** Pattern matcher for coaching-frame closings and identity collapse strings. Fires on emotional/relational intent only.
 - **Stage 2:** Small model rewrite call. Fires only when Stage 1 detects a pattern requiring natural language rewriting rather than deletion.
-- **Placement:** Post-generation, pre-stream. After grounding verification (ADR-019), before final delivery.
+- **Placement:** Post-generation, pre-stream. Before the grounding lookup (ADR-019) and the final checks.
 - **Logging:** Metadata only: intent class, pattern labels, stage fired, action, reply length before and after. No reply, rewrite or matched text.
 - **Judge separation:** Flag detection and dimensional scoring use separate judge calls to prevent interference.
 

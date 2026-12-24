@@ -848,6 +848,10 @@ class LLMAdapter:
         if buf is not None:
             buf.commit_pending_hedge()
 
+    def drop_conversation(self, session_id: str, vault_path=None) -> None:
+        """Forget a deleted conversation's history and user turns."""
+        self.conversation_buffers.drop(vault_path, session_id)
+
     def clear_conversation_buffers(self) -> None:
         """Drop every live conversation buffer and reset the default one.
         Called on vault swap. Keyed buffers cannot surface across the swap

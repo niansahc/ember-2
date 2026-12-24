@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import time
 from contextlib import ExitStack
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -68,7 +68,7 @@ def unbound():
 
 
 def _enter_stubs(stack, extra=()):
-    """Stub retrieval, generation, grounding, the coaching filter, onboarding
+    """Stub retrieval, generation, the coaching filter, onboarding
     and the extractors, so no model is called."""
     from src.api import openai_adapter as oa
 
@@ -79,9 +79,6 @@ def _enter_stubs(stack, extra=()):
         side_effect=lambda *a, **k: iter([REPLY])))
     stack.enter_context(patch.object(
         oa.llm_adapter, "generate_response", return_value=REPLY))
-    stack.enter_context(patch(
-        "src.safety.grounding_check.run_grounding_check",
-        new=AsyncMock(return_value=(True, None))))
     stack.enter_context(patch(
         "src.llm.coaching_filter.filter_coaching_frame",
         side_effect=lambda text, *_a, **_k: text))

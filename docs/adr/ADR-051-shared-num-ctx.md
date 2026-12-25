@@ -31,6 +31,12 @@ Measured with 20 synthetic prompts, one PC, Ollama 0.40.21, qwen3:8b:
    generates replies. With a remote generation host, local auxiliary calls
    ignore it. A generation host set to the local address counts as local.
 
+**Note (2026-12-25):** the default in point 2 is `default_num_ctx(model, host)`
+in the same file, which `num_ctx_for` calls. `GET /model` returns it for the
+active model and generation host as `context_length_default`, whether or not a
+preference is saved, so the UI does not hardcode a number. It is null for a
+cloud model.
+
 ### Rule for the local cap
 
 The smallest multiple of 4096 whose prompt-guard budget,

@@ -315,13 +315,14 @@ class TestModelEndpointReportsGenerationModels:
     REMOTE = {"models": [{"model": "qwen3:32b"}, {"model": "gemma4:26b-a4b-it-q4_K_M"}]}
 
     def test_unset_response_has_exactly_todays_keys(self, monkeypatch):
-        """The byte-identical claim, asserted rather than argued."""
+        """The exact key set, asserted rather than argued."""
         import src.api.main as main
 
         monkeypatch.setattr(main.ollama, "list", lambda: self.LOCAL)
         result = main.get_model_endpoint()
 
-        assert set(result) == {"model", "available", "cloud", "reference_model", "pinned"}
+        assert set(result) == {"model", "available", "cloud", "reference_model", "pinned",
+                               "context_length_default"}
         assert "generation_available" not in result
         assert "generation_host" not in result
 

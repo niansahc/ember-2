@@ -25,7 +25,7 @@ from pathlib import Path
 
 import ollama
 from src.llm.aux_client import AUX_LODESTONE_TIMEOUT_S, aux_chat
-from src.llm.context_size import num_ctx_for
+from src.llm.context_size import default_num_ctx, num_ctx_for
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.routing import iter_route_contexts
@@ -1996,7 +1996,7 @@ def get_model_endpoint():
     except Exception:
         available = []
     cloud = get_cloud_models()
-    from src.core.config import get_ember_model
+    from src.core.config import get_ember_model, get_generation_base_url
 
     # model is the adapter's active generation model; reference_model is what
     # every call-time role resolves. They are identical in production and
@@ -2010,6 +2010,12 @@ def get_model_endpoint():
         "cloud": cloud,
         "reference_model": reference_model,
         "pinned": llm_adapter.model != reference_model,
+        # What Ember uses with no context_length preference saved (ADR-051).
+        # None for a cloud model, which is sent no context size.
+        "context_length_default": (
+            None if llm_adapter._is_cloud_model(llm_adapter.model)
+            else default_num_ctx(llm_adapter.model, get_generation_base_url())
+        ),
     }
 
     # `available` is the DEFAULT client's models, and stays that way: the UI
@@ -2019,8 +2025,8 @@ def get_model_endpoint():
     # ambiguity rather than removing it.
     #
     # So when generation runs elsewhere, say so in its own fields. Omitted
-    # entirely when unset, which keeps the single-PC response byte-identical
-    # and makes the key's presence the signal that a split is active.
+    # entirely when unset, so the key's presence is the signal that a split
+    # is active.
     from src.core.config import get_ember_generation_ollama_host
 
     generation_host = get_ember_generation_ollama_host()

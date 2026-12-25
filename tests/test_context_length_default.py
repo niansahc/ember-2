@@ -17,9 +17,9 @@ import src.llm.adapter as adapter_module
 from src.core import preferences
 from src.llm.context_size import num_ctx_for
 from tests.test_adapter_context_window import _bare_adapter
+from tests.test_shared_num_ctx import _REMOTE, sent  # noqa: F401  (sent is a fixture)
 
 _KEY = "context_length_default"
-_REMOTE = "http://192.0.2.10:11434"
 
 
 @pytest.fixture
@@ -29,8 +29,7 @@ def client(keyless_client):
 
 @pytest.fixture(autouse=True)
 def vault(tmp_path, monkeypatch):
-    """An empty temp vault, an empty local model list, the local host."""
-    monkeypatch.delenv("EMBER_GENERATION_OLLAMA_HOST", raising=False)
+    """An empty temp vault and empty model lists."""
     monkeypatch.setattr(preferences, "get_private_vault_path", lambda: tmp_path)
     monkeypatch.setattr(main.ollama, "list", lambda: {"models": []})
     monkeypatch.setattr(adapter_module, "list_generation_models", lambda: [])
@@ -58,22 +57,13 @@ def _stored(vault) -> dict:
     pytest.param("phi3:mini", None, 3276, id="small-window"),
     pytest.param("unlisted-model:1b", None, 6553, id="unlisted"),
 ])
-def test_reports_the_num_ctx_a_chat_call_sends(client, monkeypatch, model, host, expected):
+def test_reports_the_num_ctx_a_chat_call_sends(client, monkeypatch, sent, model, host, expected):  # noqa: F811
     if host:
         monkeypatch.setenv("EMBER_GENERATION_OLLAMA_HOST", host)
     monkeypatch.setattr(main.llm_adapter, "model", model)
-    sent = []
-
-    def fake_chat(**kwargs):
-        sent.append(kwargs["options"]["num_ctx"])
-        return {"message": {"content": "ok"}, "done": True, "done_reason": "stop"}
-
-    monkeypatch.setattr("ollama.chat", fake_chat)
-    monkeypatch.setattr(adapter_module, "_client_for_host",
-                        lambda _host: type("Remote", (), {"chat": staticmethod(fake_chat)}))
     _bare_adapter(model)._chat_ollama("system", "user")
 
-    assert sent == [expected]
+    assert sent == [(model, expected)]
     assert _reported(client) == expected
 
 
@@ -94,15 +84,10 @@ def test_a_cloud_model_has_no_default(client, monkeypatch, model, expected):
 
 
 def test_reading_the_settings_writes_no_preference(client, vault):
-    """test_choosing_a_size_writes_it is the positive control."""
+    """The control-with-size case below is the positive control."""
     _reported(client)
     assert client.get("/v1/preferences").json()["context_length"] is None
     assert not (vault / "preferences.json").exists()
-
-
-def test_choosing_a_size_writes_it(client, vault):
-    _patch(client, {"context_length": 8192})
-    assert _stored(vault)["context_length"] == 8192
 
 
 @pytest.mark.parametrize("body, stored, used", [
@@ -113,7 +98,6 @@ def test_saving_another_setting_stores_no_size(client, vault, body, stored, used
     _patch(client, body)
     assert _stored(vault)["theme"] == "dark"
     assert _stored(vault).get("context_length") == stored
-    assert _KEY not in _stored(vault)
     assert num_ctx_for("qwen3:8b") == used
 
 

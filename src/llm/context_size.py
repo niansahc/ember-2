@@ -50,15 +50,15 @@ def _declared_window(model: str) -> int:
     return MODEL_CONTEXT_WINDOWS.get(model, _UNLISTED_MODEL_WINDOW)
 
 
-def default_num_ctx(model: str, host: str | None = None) -> int:
+def default_num_ctx(model: str, host: str) -> int:
     """The num_ctx for `model` on `host` when no preference is saved.
 
     80% of the model's declared window (MODEL_CONTEXT_WINDOWS, 8192 for an
     unlisted model), capped at the ceiling for the host, at least 2048.
     GET /model reports it, so it never reads the `context_length` preference.
     """
-    local = get_ollama_base_url()
-    ceiling = LOCAL_NUM_CTX_CEILING if _same_host(host or local, local) else REMOTE_NUM_CTX_CEILING
+    local = _same_host(host, get_ollama_base_url())
+    ceiling = LOCAL_NUM_CTX_CEILING if local else REMOTE_NUM_CTX_CEILING
     return max(_MIN_NUM_CTX, min(int(_declared_window(model) * 0.8), ceiling))
 
 
@@ -69,18 +69,17 @@ def num_ctx_for(model: str, host: str | None = None) -> int:
       1. The `context_length` preference, on the host that generates replies.
          With a remote generation host, local auxiliary calls ignore it.
       2. default_num_ctx().
-    The result is clamped to [2048, declared window], so a preference above
-    the model's window clamps: Ollama would silently truncate at the real
-    limit (B-QUAL-001).
+    A preference is clamped to [2048, declared window]: above the model's
+    window, Ollama would silently truncate at the real limit (B-QUAL-001).
     """
     from src.core.preferences import get as get_pref
 
-    value = default_num_ctx(model, host)
-
-    if _same_host(host or get_ollama_base_url(), get_generation_base_url()):
+    host = host or get_ollama_base_url()
+    if _same_host(host, get_generation_base_url()):
         try:
-            value = int(get_pref("context_length", None))
+            preference = int(get_pref("context_length", None))
         except (TypeError, ValueError):
             pass  # unset or not a number: the computed default stands
-
-    return max(_MIN_NUM_CTX, min(_declared_window(model), value))
+        else:
+            return max(_MIN_NUM_CTX, min(_declared_window(model), preference))
+    return default_num_ctx(model, host)

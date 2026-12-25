@@ -195,7 +195,7 @@ from src.llm.aux_client import (
     AUX_SUMMARY_TIMEOUT_S,
     aux_chat,
 )
-from src.llm.context_size import num_ctx_for
+from src.llm.context_size import default_num_ctx, num_ctx_for
 from src.llm.prompt_builder import PromptBuilder
 from src.llm.prompt_guardrail import OLLAMA_NUM_PREDICT, trim_to_fit
 from src.llm.refusal import FallbackText, RefusalText, is_review_refusal
@@ -927,6 +927,13 @@ class LLMAdapter:
         back to self.model.
         """
         return num_ctx_for(model or self.model, get_generation_base_url())
+
+    def default_context_length(self) -> int | None:
+        """The active model's num_ctx with no preference saved (ADR-051).
+        None for a cloud model, which is sent no context size."""
+        if self._is_cloud_model(self.model):
+            return None
+        return default_num_ctx(self.model, get_generation_base_url())
 
     def _chat_ollama(
         self, system_prompt: str, user_message: str,

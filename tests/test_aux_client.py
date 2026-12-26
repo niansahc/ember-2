@@ -101,11 +101,15 @@ def _point_at(monkeypatch, server):
 def test_hung_server_raises_timeout_and_logs_outcome(serve, monkeypatch, caplog):
     _point_at(monkeypatch, serve(_Hangs))
     caplog.set_level(logging.INFO, logger="ember.aux")
+    timeout_s = 0.5
+    # Built (and cached) before the clock starts: loading the CA bundle takes
+    # about a second, several under load, and the client timeout does not cover it.
+    aux_client._client_for_timeout(timeout_s)
 
     start = time.perf_counter()
     with pytest.raises(httpx.TimeoutException):
         aux_client.aux_chat(
-            tag="COACHING_FILTER", step="semantic check", timeout_s=0.5,
+            tag="COACHING_FILTER", step="semantic check", timeout_s=timeout_s,
             model="m", messages=[{"role": "user", "content": "SECRET-TEXT"}],
         )
     elapsed = time.perf_counter() - start

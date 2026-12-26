@@ -73,6 +73,7 @@ import json
 import logging
 import math
 import sqlite3
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -88,6 +89,8 @@ from src.tiering.source_bound import bound_tier
 logger = logging.getLogger("ember.tiering")
 
 _LOG_DIR = Path(__file__).resolve().parents[2] / "logs" / "tiering"
+# On Windows, overlapping appends to one file lose lines.
+_log_lock = threading.Lock()
 
 
 def _recency_score(
@@ -409,7 +412,7 @@ class TieringService:
             "transitions": transitions,
         }
 
-        with log_file.open("a", encoding="utf-8") as f:
+        with _log_lock, log_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
 
         logger.info("[TIERING] Transitions: %s", json.dumps(transitions))

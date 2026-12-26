@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +32,8 @@ logger = logging.getLogger("ember.deviation")
 
 _LOG_DIR = Path(__file__).resolve().parents[2] / "logs" / "deviation"
 _LOG_DIR.mkdir(parents=True, exist_ok=True)
+# On Windows, overlapping appends to one file lose lines.
+_log_lock = threading.Lock()
 
 # ── Intent classes that trigger detection ─────────────────────────────────
 
@@ -299,7 +302,7 @@ def _log_detection(
     if error_type is not None:
         entry["error_type"] = error_type
     log_file = _LOG_DIR / f"{datetime.now().strftime('%Y-%m-%d')}.log"
-    with log_file.open("a", encoding="utf-8") as f:
+    with _log_lock, log_file.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
 
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,8 @@ VISION_UNAVAILABLE_RESPONSE: str = (
 # per UTC day. Diagnoses vision pipeline activity that the HTTP audit log
 # can't reach (failures inside analyze(), empty-input early returns, etc.).
 _LOG_DIR = Path(__file__).resolve().parents[2] / "logs" / "vision"
+# On Windows, overlapping appends to one file lose lines.
+_log_lock = threading.Lock()
 
 
 # The only fields a vision log line may carry. The description is model
@@ -91,7 +94,7 @@ def _log_vision(event: str, **fields: Any) -> None:
             **{k: v for k, v in fields.items() if k in _VISION_LOG_FIELDS},
         }
         log_file = _LOG_DIR / f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.log"
-        with log_file.open("a", encoding="utf-8") as f:
+        with _log_lock, log_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
     except Exception as exc:
         logger.warning("[VISION_LOG] Write failed (non-fatal): %s", type(exc).__name__)

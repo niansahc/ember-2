@@ -257,8 +257,12 @@ def test_control_a_text_upload_writes_one_parse_copy(client, monkeypatch):
 
 
 def test_control_parsing_the_shared_path_mixes_uploads(client, vault, monkeypatch):
-    seen, _ = _same_name_uploads(
-        client, vault, monkeypatch,
-        parse_path=lambda work_dir, saved_path: saved_path,
-    )
+    both_published = threading.Barrier(2, timeout=20)
+
+    def shared_path(work_dir, saved_path):
+        # Windows refuses to replace a file the other upload has open.
+        both_published.wait()
+        return saved_path
+
+    seen, _ = _same_name_uploads(client, vault, monkeypatch, parse_path=shared_path)
     assert len(set(seen)) == 1

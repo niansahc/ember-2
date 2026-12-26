@@ -16,6 +16,7 @@ import logging
 import os
 import secrets
 import signal
+import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -124,6 +125,8 @@ configure_app_logging()
 
 _AUDIT_LOG_DIR = Path(__file__).resolve().parents[2] / "logs" / "audit"
 _AUDIT_LOG_DIR.mkdir(parents=True, exist_ok=True)
+# On Windows, overlapping appends to one file lose lines.
+_audit_log_lock = threading.Lock()
 
 
 def _write_audit_log(method: str, route: str, client_ip: str, status: int, ms: int,
@@ -140,7 +143,7 @@ def _write_audit_log(method: str, route: str, client_ip: str, status: int, ms: i
         record["intent"] = intent_class
     entry = json.dumps(record)
     log_file = _AUDIT_LOG_DIR / f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.log"
-    with log_file.open("a", encoding="utf-8") as f:
+    with _audit_log_lock, log_file.open("a", encoding="utf-8") as f:
         f.write(entry + "\n")
 
 
@@ -2100,7 +2103,6 @@ def run_tiering(request: Request):
 # Started from the app lifespan (_lifespan), not at import, so processes that
 # only import this module (test collection, scripts, probes) never run it.
 
-import threading
 import time as _time
 
 

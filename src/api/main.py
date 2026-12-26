@@ -47,6 +47,7 @@ from src.core.config import (
     get_extra_allowed_hosts,
     resolve_vault_path,
 )
+from src.core.daily_log import append_line
 from src.core.jsonio import RecordExistsError
 from src.core.paths import resolve_inside
 from src.memory.service import MemoryService
@@ -138,10 +139,8 @@ def _write_audit_log(method: str, route: str, client_ip: str, status: int, ms: i
     }
     if intent_class:
         record["intent"] = intent_class
-    entry = json.dumps(record)
     log_file = _AUDIT_LOG_DIR / f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.log"
-    with log_file.open("a", encoding="utf-8") as f:
-        f.write(entry + "\n")
+    append_line(log_file, json.dumps(record))
 
 
 @asynccontextmanager

@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from src.core.daily_log import append_line
 from src.llm.aux_client import AUX_VISION_TIMEOUT_S, aux_chat
 from src.llm.context_size import num_ctx_for
 
@@ -91,8 +92,7 @@ def _log_vision(event: str, **fields: Any) -> None:
             **{k: v for k, v in fields.items() if k in _VISION_LOG_FIELDS},
         }
         log_file = _LOG_DIR / f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.log"
-        with log_file.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
+        append_line(log_file, json.dumps(record))
     except Exception as exc:
         logger.warning("[VISION_LOG] Write failed (non-fatal): %s", type(exc).__name__)
 

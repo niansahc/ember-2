@@ -82,6 +82,7 @@ from src.core.config import (
     get_tier_hot_threshold,
     get_tier_warm_threshold,
 )
+from src.core.daily_log import append_line
 from src.core.timestamps import parse_vault_timestamp
 from src.tiering.source_bound import bound_tier
 
@@ -409,7 +410,6 @@ class TieringService:
             "transitions": transitions,
         }
 
-        with log_file.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
+        append_line(log_file, json.dumps(entry))
 
         logger.info("[TIERING] Transitions: %s", json.dumps(transitions))

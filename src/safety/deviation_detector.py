@@ -23,6 +23,7 @@ from typing import Any
 
 import yaml
 
+from src.core.daily_log import append_line
 from src.memory.write_memory import write_memory
 
 logger = logging.getLogger("ember.deviation")
@@ -299,8 +300,7 @@ def _log_detection(
     if error_type is not None:
         entry["error_type"] = error_type
     log_file = _LOG_DIR / f"{datetime.now().strftime('%Y-%m-%d')}.log"
-    with log_file.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry) + "\n")
+    append_line(log_file, json.dumps(entry))
 
 
 def _second_pass_log_fields(result: str, evidence: str) -> dict[str, Any]:

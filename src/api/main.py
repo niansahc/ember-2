@@ -2010,6 +2010,7 @@ def get_model_endpoint():
         "cloud": cloud,
         "reference_model": reference_model,
         "pinned": llm_adapter.model != reference_model,
+        "context_length_default": llm_adapter.default_context_length(),
     }
 
     # `available` is the DEFAULT client's models, and stays that way: the UI
@@ -2019,8 +2020,8 @@ def get_model_endpoint():
     # ambiguity rather than removing it.
     #
     # So when generation runs elsewhere, say so in its own fields. Omitted
-    # entirely when unset, which keeps the single-PC response byte-identical
-    # and makes the key's presence the signal that a split is active.
+    # entirely when unset, so the key's presence is the signal that a split
+    # is active.
     from src.core.config import get_ember_generation_ollama_host
 
     generation_host = get_ember_generation_ollama_host()

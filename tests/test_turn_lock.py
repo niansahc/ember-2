@@ -251,10 +251,16 @@ def test_control_without_the_offers_lock_the_offer_is_lost(monkeypatch):
 # --- Turns through the route ----------------------------------------------
 
 
-def _timed_generate(events):
+def _overlapping_generate(events, wait_s):
+    """The first turn stays inside generation until a second turn starts, or
+    for wait_s if none does."""
+    second_started = threading.Event()
+
     def generate(*_a, **_k):
         events.append("start")
-        time.sleep(0.2)
+        if events.count("start") > 1:
+            second_started.set()
+        second_started.wait(wait_s)
         events.append("end")
         yield MODEL_REPLY
     return generate
@@ -263,7 +269,7 @@ def _timed_generate(events):
 def test_same_session_streams_do_not_interleave(env):
     client, _, llm = env
     events: list[str] = []
-    llm.generate_response_iter.side_effect = _timed_generate(events)
+    llm.generate_response_iter.side_effect = _overlapping_generate(events, wait_s=0.2)
 
     results, errors = run_in_threads(
         lambda _i: _post(client, "tell me more", "sess_test_lock_order", stream=True), 2)
@@ -276,7 +282,8 @@ def test_same_session_streams_do_not_interleave(env):
 def test_control_without_the_lock_streams_interleave(env, no_lock):
     client, _, llm = env
     events: list[str] = []
-    llm.generate_response_iter.side_effect = _timed_generate(events)
+    # Ends as soon as the second turn starts; 10 s only bounds a failure.
+    llm.generate_response_iter.side_effect = _overlapping_generate(events, wait_s=10)
 
     _, errors = run_in_threads(
         lambda _i: _post(client, "tell me more", "sess_test_lock_order_ctl", stream=True), 2)

@@ -9,10 +9,12 @@ attempts are counted. The real credential store is never reached.
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
 from src.security import pin_service
+from tests.conftest import run_in_threads
 
 PIN, PHRASE = "1111", "synthetic recovery phrase"
 SENTINEL = "SENTINEL-EXC-TEXT-9042"
@@ -55,29 +57,25 @@ def store(monkeypatch):
     monkeypatch.setattr("keyring.get_password", s.get)
     monkeypatch.setattr("keyring.set_password", s.set)
     monkeypatch.setattr(pin_service, "_BCRYPT_ROUNDS", 4)
-    pin_service._failed_attempts.clear()
+    pin_service.clear_failed_attempts()
     yield s
-    pin_service._failed_attempts.clear()
+    pin_service.clear_failed_attempts()
 
 
 @pytest.fixture
 def owner(store):
     """The store of a user who has a PIN and a recovery passphrase."""
-    pin_service.set_pin(PIN)
-    pin_service.set_recovery_passphrase(PHRASE)
+    pin_service.set_pin_and_passphrase(PIN, PHRASE)
     return store
 
 
 @pytest.fixture
 def post(keyless_client):
-    from starlette.testclient import TestClient
-
-    client = TestClient(keyless_client.app, raise_server_exceptions=False)
-    return lambda name, body: client.post(f"/v1/security/pin/{name}", json=body)
+    return lambda name, body: keyless_client.post(f"/v1/security/pin/{name}", json=body)
 
 
 def _failures() -> int:
-    return 5 - pin_service.get_remaining_attempts("testclient")
+    return len(pin_service._failed_attempts)
 
 
 def _set_body(pin="9999", phrase="another synthetic phrase"):
@@ -187,24 +185,18 @@ def test_the_correct_pin_is_refused_while_locked_out(owner, post):
 
 def test_parallel_guesses_share_five_attempts(owner, post, monkeypatch):
     """12 guesses at once over three endpoints: 5 are judged, 7 get 429."""
-    judged, codes = [], []
-    start = threading.Barrier(12)
+    judged = []
+    names = list(_WRONG) * 4
 
     def slow_verify(value, stored):
         judged.append(1)
-        threading.Event().wait(0.05)
+        time.sleep(0.05)
         return False
 
-    def guess(name):
-        start.wait(10)
-        codes.append(post(name, _WRONG[name]).status_code)
-
     monkeypatch.setattr(pin_service, "_verify", slow_verify)
-    threads = [threading.Thread(target=guess, args=(n,)) for n in list(_WRONG) * 4]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(30)
+    codes, errors = run_in_threads(
+        lambda i: post(names[i], _WRONG[names[i]]).status_code, len(names))
+    assert not errors
     assert len(codes) == 12
     assert len(judged) == 5
     assert codes.count(429) == 7

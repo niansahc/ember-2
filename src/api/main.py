@@ -1245,8 +1245,8 @@ def _pin_service():
         raise HTTPException(status_code=503, detail="PIN service unavailable. Try again.")
 
 
-def _require_attempts_left(pins, client_ip: str) -> None:
-    if not pins.check_rate_limit(client_ip):
+def _require_attempts_left(pins) -> None:
+    if not pins.check_rate_limit():
         raise HTTPException(status_code=429, detail="Too many attempts. Try again in 5 minutes.")
 
 
@@ -1276,25 +1276,23 @@ def pin_set_endpoint(body: PinSetRequest):
 @limiter.limit("5/minute")
 def pin_verify_endpoint(request: Request, body: PinVerifyRequest):
     """Verify a PIN. No API key auth: this IS the UI auth. Rate-limited."""
-    client_ip = request.client.host
     with _pin_service() as pins:
-        _require_attempts_left(pins, client_ip)
+        _require_attempts_left(pins)
         if pins.verify_pin(body.pin):
             pins.clear_failed_attempts()
             return {"valid": True}
-        return {"valid": False, "remaining_attempts": pins.record_failed_attempt(client_ip)}
+        return {"valid": False, "remaining_attempts": pins.record_failed_attempt()}
 
 
 @app.post("/v1/security/pin/recover")
 @limiter.limit("5/minute")
 def pin_recover_endpoint(request: Request, body: PinRecoverRequest):
     """Recover access with passphrase and set new PIN. Rate-limited."""
-    client_ip = request.client.host
     with _pin_service() as pins:
-        _require_attempts_left(pins, client_ip)
+        _require_attempts_left(pins)
         _require_valid_length(pins, "PIN", body.new_pin, 4)
         if not pins.verify_recovery_passphrase(body.recovery_passphrase):
-            pins.record_failed_attempt(client_ip)
+            pins.record_failed_attempt()
             raise HTTPException(status_code=403, detail="Invalid recovery passphrase")
         pins.set_pin(body.new_pin)
         pins.clear_failed_attempts()
@@ -1311,16 +1309,15 @@ def pin_change_endpoint(request: Request, body: PinChangeRequest):
     passphrase: a user who has forgotten the PIN must use
     /v1/security/pin/recover instead.
     """
-    client_ip = request.client.host
     with _pin_service() as pins:
-        _require_attempts_left(pins, client_ip)
+        _require_attempts_left(pins)
         _require_valid_length(pins, "PIN", body.new_pin, 4)
         if not pins.change_pin(body.current_pin, body.new_pin):
             raise HTTPException(
                 status_code=403,
                 detail={
                     "error": "Invalid current PIN",
-                    "remaining_attempts": pins.record_failed_attempt(client_ip),
+                    "remaining_attempts": pins.record_failed_attempt(),
                 },
             )
         pins.clear_failed_attempts()

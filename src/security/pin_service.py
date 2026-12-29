@@ -96,21 +96,20 @@ def _recent_failures() -> int:
     return len(_failed_attempts)
 
 
-def check_rate_limit(client_ip: str) -> bool:
+def check_rate_limit(client_ip: str | None = None) -> bool:
     """
     Check if PIN entry is allowed. Returns False during a lockout.
 
-    `client_ip` does not change the answer, here or below: there is one PIN,
+    `client_ip` is accepted and ignored, here and below: there is one PIN,
     and a caller on this PC can choose the address it is seen under.
     """
     return _recent_failures() < _MAX_ATTEMPTS
 
 
-def record_failed_attempt(client_ip: str) -> int:
+def record_failed_attempt(client_ip: str | None = None) -> int:
     """Record a failed attempt. Returns remaining attempts before lockout."""
-    _recent_failures()
     _failed_attempts.append(time.time())
-    return get_remaining_attempts(client_ip)
+    return get_remaining_attempts()
 
 
 def clear_failed_attempts() -> None:
@@ -118,7 +117,7 @@ def clear_failed_attempts() -> None:
     _failed_attempts.clear()
 
 
-def get_remaining_attempts(client_ip: str) -> int:
+def get_remaining_attempts(client_ip: str | None = None) -> int:
     """Get remaining attempts before lockout."""
     return max(0, _MAX_ATTEMPTS - _recent_failures())
 

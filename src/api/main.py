@@ -17,7 +17,7 @@ import os
 import secrets
 import signal
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
 from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
@@ -1229,56 +1229,75 @@ def pin_status_endpoint():
         raise HTTPException(status_code=503, detail="PIN status unavailable")
 
 
+@contextmanager
+def _pin_service():
+    """The PIN service with its lock held. When it or the credential store
+    fails, answer 503: the caller's PIN was not judged, so nothing counts as
+    a failed attempt."""
+    try:
+        from src.security import pin_service
+        with pin_service.lock:
+            yield pin_service
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("[PIN] PIN service unavailable: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="PIN service unavailable. Try again.")
+
+
+def _require_attempts_left(pins, client_ip: str) -> None:
+    if not pins.check_rate_limit(client_ip):
+        raise HTTPException(status_code=429, detail="Too many attempts. Try again in 5 minutes.")
+
+
+def _require_valid_length(pins, label: str, value: str, minimum: int) -> None:
+    if len(value) < minimum:
+        raise HTTPException(status_code=400, detail=f"{label} must be at least {minimum} characters")
+    if len(value.encode("utf-8")) > pins.MAX_SECRET_BYTES:
+        raise HTTPException(
+            status_code=400, detail=f"{label} is too long (at most {pins.MAX_SECRET_BYTES} bytes)")
+
+
 @app.post("/v1/security/pin/set")
 def pin_set_endpoint(body: PinSetRequest):
-    """Set PIN and recovery passphrase. Requires API key auth."""
-    try:
-        from src.security.pin_service import set_pin, set_recovery_passphrase
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"PIN service unavailable: {exc}")
-    if len(body.pin) < 4:
-        raise HTTPException(status_code=400, detail="PIN must be at least 4 characters")
-    if len(body.recovery_passphrase) < 20:
-        raise HTTPException(status_code=400, detail="Recovery passphrase must be at least 20 characters")
-    set_pin(body.pin)
-    set_recovery_passphrase(body.recovery_passphrase)
+    """First setup of PIN and recovery passphrase. Requires API key auth.
+    Refused when a PIN exists: the key alone does not prove the owner, so
+    replacing one goes through change or recover."""
+    with _pin_service() as pins:
+        if pins.pin_is_set():
+            raise HTTPException(status_code=409, detail="A PIN is already set")
+        _require_valid_length(pins, "PIN", body.pin, 4)
+        _require_valid_length(pins, "Recovery passphrase", body.recovery_passphrase, 20)
+        pins.set_pin_and_passphrase(body.pin, body.recovery_passphrase)
     return {"status": "set"}
 
 
 @app.post("/v1/security/pin/verify")
 @limiter.limit("5/minute")
 def pin_verify_endpoint(request: Request, body: PinVerifyRequest):
-    """Verify a PIN. No API key auth — this IS the UI auth. Rate-limited."""
-    try:
-        from src.security.pin_service import verify_pin, check_rate_limit, record_failed_attempt, get_remaining_attempts
-    except Exception:
-        return {"valid": False, "error": "PIN service unavailable"}
+    """Verify a PIN. No API key auth: this IS the UI auth. Rate-limited."""
     client_ip = request.client.host
-    if not check_rate_limit(client_ip):
-        raise HTTPException(status_code=429, detail="Too many attempts. Try again in 5 minutes.")
-    if verify_pin(body.pin):
-        return {"valid": True}
-    remaining = record_failed_attempt(client_ip)
-    return {"valid": False, "remaining_attempts": remaining}
+    with _pin_service() as pins:
+        _require_attempts_left(pins, client_ip)
+        if pins.verify_pin(body.pin):
+            pins.clear_failed_attempts()
+            return {"valid": True}
+        return {"valid": False, "remaining_attempts": pins.record_failed_attempt(client_ip)}
 
 
 @app.post("/v1/security/pin/recover")
 @limiter.limit("5/minute")
 def pin_recover_endpoint(request: Request, body: PinRecoverRequest):
     """Recover access with passphrase and set new PIN. Rate-limited."""
-    try:
-        from src.security.pin_service import verify_recovery_passphrase, set_pin, check_rate_limit, record_failed_attempt
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"PIN service unavailable: {exc}")
     client_ip = request.client.host
-    if not check_rate_limit(client_ip):
-        raise HTTPException(status_code=429, detail="Too many attempts. Try again in 5 minutes.")
-    if not verify_recovery_passphrase(body.recovery_passphrase):
-        record_failed_attempt(client_ip)
-        raise HTTPException(status_code=403, detail="Invalid recovery passphrase")
-    if len(body.new_pin) < 4:
-        raise HTTPException(status_code=400, detail="PIN must be at least 4 characters")
-    set_pin(body.new_pin)
+    with _pin_service() as pins:
+        _require_attempts_left(pins, client_ip)
+        _require_valid_length(pins, "PIN", body.new_pin, 4)
+        if not pins.verify_recovery_passphrase(body.recovery_passphrase):
+            pins.record_failed_attempt(client_ip)
+            raise HTTPException(status_code=403, detail="Invalid recovery passphrase")
+        pins.set_pin(body.new_pin)
+        pins.clear_failed_attempts()
     return {"status": "recovered"}
 
 
@@ -1289,43 +1308,22 @@ def pin_change_endpoint(request: Request, body: PinChangeRequest):
 
     Rate-limited and API-key authenticated (routine rotation by a user
     who is already signed in). Intentionally decoupled from the recovery
-    passphrase — this endpoint is for users who know their current PIN.
-    Users who have forgotten their PIN must use /v1/security/pin/recover
-    instead.
+    passphrase: a user who has forgotten the PIN must use
+    /v1/security/pin/recover instead.
     """
-    try:
-        from src.security.pin_service import (
-            change_pin,
-            check_rate_limit,
-            record_failed_attempt,
-            get_remaining_attempts,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"PIN service unavailable: {exc}")
-
     client_ip = request.client.host
-    if not check_rate_limit(client_ip):
-        raise HTTPException(
-            status_code=429,
-            detail="Too many attempts. Try again in 5 minutes.",
-        )
-
-    if len(body.new_pin) < 4:
-        raise HTTPException(
-            status_code=400,
-            detail="PIN must be at least 4 characters",
-        )
-
-    if not change_pin(body.current_pin, body.new_pin):
-        remaining = record_failed_attempt(client_ip)
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "error": "Invalid current PIN",
-                "remaining_attempts": remaining,
-            },
-        )
-
+    with _pin_service() as pins:
+        _require_attempts_left(pins, client_ip)
+        _require_valid_length(pins, "PIN", body.new_pin, 4)
+        if not pins.change_pin(body.current_pin, body.new_pin):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "Invalid current PIN",
+                    "remaining_attempts": pins.record_failed_attempt(client_ip),
+                },
+            )
+        pins.clear_failed_attempts()
     return {"status": "changed"}
 
 

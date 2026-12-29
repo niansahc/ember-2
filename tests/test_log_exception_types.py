@@ -17,6 +17,8 @@ import logging
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 SENTINEL = "SENTINEL-EXC-TEXT-5527"
 
 
@@ -43,10 +45,10 @@ def test_keyring_read_failure_logs_type_only(caplog):
 
     with patch("keyring.get_password", side_effect=RuntimeError(SENTINEL)), \
          caplog.at_level(logging.INFO):
-        result = pin_service._get_keyring("ember-test-service")
+        with pytest.raises(RuntimeError):
+            pin_service._get_keyring("ember-test-service")
 
     text = _messages(caplog)
-    assert result is None
     assert "RuntimeError" in text     # control: the site logged
     assert SENTINEL not in text
 

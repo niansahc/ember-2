@@ -13,6 +13,7 @@ Uses bcrypt with work factor 12.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 import bcrypt
@@ -27,8 +28,16 @@ _KEYRING_USERNAME = "hash"
 # Bcrypt work factor
 _BCRYPT_ROUNDS = 12
 
-# Rate limiting: track failed attempts per IP (module-level, resets on restart)
-_failed_attempts: dict[str, list[float]] = {}
+# bcrypt reads at most 72 bytes; version 5 raises on more.
+MAX_SECRET_BYTES = 72
+
+# Held from the attempt check to the recorded result, and for every PIN write,
+# so parallel guesses are counted and two writers cannot interleave.
+lock = threading.RLock()
+
+# Rate limiting: times of recent failed attempts, one total for every client
+# (module-level, resets on restart)
+_failed_attempts: list[float] = []
 _MAX_ATTEMPTS = 5
 _LOCKOUT_SECONDS = 300  # 5 minutes
 
@@ -46,20 +55,15 @@ def _verify(value: str, stored_hash: str) -> bool:
         return False
 
 
-def _get_keyring(service: str, *, strict: bool = False) -> str | None:
-    """Read a hash from the OS credential store.
-
-    A failed read returns None, the same as nothing stored, unless `strict`
-    is set, which raises it.
-    """
+def _get_keyring(service: str) -> str | None:
+    """Read a hash from the OS credential store; None when nothing is stored.
+    A failed read raises: it says nothing about whether a PIN exists."""
     try:
         import keyring
         return keyring.get_password(service, _KEYRING_USERNAME)
     except Exception as exc:
         logger.warning("[PIN_SERVICE] Failed to read from keyring: %s", type(exc).__name__)
-        if strict:
-            raise
-        return None
+        raise
 
 
 def _set_keyring(service: str, value: str) -> None:
@@ -85,34 +89,38 @@ def _delete_keyring(service: str) -> None:
 # Rate limiting
 # ---------------------------------------------------------------------------
 
+def _recent_failures() -> int:
+    """Drop failures older than the lockout window; return how many remain."""
+    now = time.time()
+    _failed_attempts[:] = [t for t in _failed_attempts if now - t < _LOCKOUT_SECONDS]
+    return len(_failed_attempts)
+
+
 def check_rate_limit(client_ip: str) -> bool:
     """
-    Check if a client is rate-limited. Returns True if allowed, False if locked out.
+    Check if PIN entry is allowed. Returns False during a lockout.
+
+    `client_ip` does not change the answer, here or below: there is one PIN,
+    and a caller on this PC can choose the address it is seen under.
     """
-    now = time.time()
-    attempts = _failed_attempts.get(client_ip, [])
-    # Remove attempts older than lockout window
-    attempts = [t for t in attempts if now - t < _LOCKOUT_SECONDS]
-    _failed_attempts[client_ip] = attempts
-    return len(attempts) < _MAX_ATTEMPTS
+    return _recent_failures() < _MAX_ATTEMPTS
 
 
 def record_failed_attempt(client_ip: str) -> int:
     """Record a failed attempt. Returns remaining attempts before lockout."""
-    now = time.time()
-    attempts = _failed_attempts.get(client_ip, [])
-    attempts = [t for t in attempts if now - t < _LOCKOUT_SECONDS]
-    attempts.append(now)
-    _failed_attempts[client_ip] = attempts
-    return max(0, _MAX_ATTEMPTS - len(attempts))
+    _recent_failures()
+    _failed_attempts.append(time.time())
+    return get_remaining_attempts(client_ip)
+
+
+def clear_failed_attempts() -> None:
+    """Forget earlier failures after a correct PIN or passphrase."""
+    _failed_attempts.clear()
 
 
 def get_remaining_attempts(client_ip: str) -> int:
     """Get remaining attempts before lockout."""
-    now = time.time()
-    attempts = _failed_attempts.get(client_ip, [])
-    attempts = [t for t in attempts if now - t < _LOCKOUT_SECONDS]
-    return max(0, _MAX_ATTEMPTS - len(attempts))
+    return max(0, _MAX_ATTEMPTS - _recent_failures())
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +129,7 @@ def get_remaining_attempts(client_ip: str) -> int:
 
 def pin_is_set() -> bool:
     """Check if a PIN has been configured. Raises if that cannot be read."""
-    return _get_keyring(_PIN_SERVICE, strict=True) is not None
+    return _get_keyring(_PIN_SERVICE) is not None
 
 
 def set_pin(pin: str) -> None:
@@ -129,6 +137,15 @@ def set_pin(pin: str) -> None:
     hashed = _hash(pin)
     _set_keyring(_PIN_SERVICE, hashed)
     logger.info("[PIN_SERVICE] PIN set successfully")
+
+
+def set_pin_and_passphrase(pin: str, passphrase: str) -> None:
+    """First setup. Both values are hashed before either is written, and the
+    PIN is written last, so a failure at any point leaves no PIN set."""
+    pin_hash, passphrase_hash = _hash(pin), _hash(passphrase)
+    _set_keyring(_RECOVERY_SERVICE, passphrase_hash)
+    _set_keyring(_PIN_SERVICE, pin_hash)
+    logger.info("[PIN_SERVICE] PIN and recovery passphrase set successfully")
 
 
 def verify_pin(pin: str) -> bool:

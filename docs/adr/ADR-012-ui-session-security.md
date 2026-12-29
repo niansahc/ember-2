@@ -54,3 +54,22 @@ before multi-user deployment. See TDD section 37.
 - Phase 2: what is the inactivity timeout default? (15 minutes suggested)
 - Phase 2: what happens if the user forgets the passphrase? (recovery
   via API key verification?)
+
+## Amendment (2026-12-29, proof before a PIN is replaced)
+
+**First setup only.** `POST /v1/security/pin/set` answers 409 when a PIN exists. The API key does not prove the owner, since the UI build carries it, so replacing a PIN needs the current PIN (`/pin/change`) or the recovery passphrase (`/pin/recover`). The recovery passphrase cannot be changed while a PIN is set.
+
+**All or nothing.** Both values are checked against bcrypt's 72-byte limit and hashed before either is written. The PIN is written last, so a failed setup leaves no PIN set.
+
+**Failures are not wrong PINs.** When the credential store cannot be read or written, set, verify, change and recover answer 503 and count no attempt.
+
+**One attempt total.** Five failed attempts within 5 minutes lock PIN entry for every client until the oldest expires. The count was per address, but a program on the same PC can choose its address with an `X-Forwarded-For` header, which the server trusts from loopback. The cost is that any client that can reach Ember can cause the lockout. A correct PIN or passphrase clears the count. One lock covers each attempt from its check to its result, and every PIN write.
+
+**Reset when both the PIN and the recovery passphrase are lost.** This answers the open question above on a forgotten passphrase. Delete Ember's saved entries from the operating system's credential store, then set a new PIN in Settings. On Windows: Credential Manager, Windows Credentials, Generic Credentials. Delete every one of these that is listed:
+
+- `ember-2-pin`
+- `hash@ember-2-pin`
+- `ember-2-recovery`
+- `hash@ember-2-recovery`
+
+The `hash@` entries hold the previous value and appear after a PIN or passphrase has been replaced. If `ember-2-pin` is deleted and `hash@ember-2-pin` is left, the previous PIN becomes active again.

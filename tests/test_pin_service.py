@@ -4,6 +4,8 @@ tests/test_pin_service.py
 Tests for PIN/passphrase security service (ADR-012 Phase 2).
 """
 
+import logging
+
 import pytest
 from unittest.mock import patch, MagicMock
 
@@ -22,6 +24,7 @@ from src.security.pin_service import (
     get_remaining_attempts,
     _failed_attempts,
 )
+from tests.conftest import UI_FIXTURE_API_KEY, ui_client
 
 
 class TestHashing:
@@ -313,3 +316,55 @@ class TestPinChangeEndpoint:
             # decreased by 1 (from 5 to 4 for the test client IP).
             remaining = get_remaining_attempts("testclient")
             assert remaining == 4
+
+
+class TestPinStatusFailure:
+    """A PIN that cannot be read must not be reported as "no PIN"."""
+
+    URL = "/v1/security/pin/status"
+    SENTINEL = "SENTINEL-EXC-TEXT-7316"
+
+    @pytest.fixture
+    def client(self, ui_tree):
+        with ui_client(ui_tree, api_key=UI_FIXTURE_API_KEY) as c:
+            yield c
+
+    def test_status_503_when_keyring_read_fails(self, client, caplog):
+        with patch("keyring.get_password", side_effect=RuntimeError(self.SENTINEL)), \
+             caplog.at_level(logging.INFO):
+            response = client.get(self.URL)
+
+        assert response.status_code == 503
+        assert "pin_set" not in response.json()
+        assert "[PIN_STATUS]" in caplog.text
+        assert "RuntimeError" in caplog.text
+        assert self.SENTINEL not in response.text
+        assert self.SENTINEL not in caplog.text
+
+    def test_status_503_when_pin_service_raises(self, client):
+        with patch("src.security.pin_service.pin_is_set", side_effect=RuntimeError(self.SENTINEL)):
+            response = client.get(self.URL)
+
+        assert response.status_code == 503
+        assert "pin_set" not in response.json()
+        assert self.SENTINEL not in response.text
+
+    @pytest.mark.parametrize(
+        "stored, expected", [(None, False), ("$2b$12$somehash", True)], ids=["no_pin", "pin_set"]
+    )
+    def test_status_200_when_keyring_works(self, client, stored, expected):
+        """Positive control: the 503 comes from the failure, not the endpoint."""
+        with patch("keyring.get_password", return_value=stored):
+            response = client.get(self.URL)
+
+        assert response.status_code == 200
+        assert response.json() == {"pin_set": expected}
+
+    def test_pin_is_set_raises_when_keyring_read_fails(self):
+        with patch("keyring.get_password", side_effect=RuntimeError("unavailable")):
+            with pytest.raises(RuntimeError):
+                pin_is_set()
+
+    def test_verify_pin_refuses_when_keyring_read_fails(self):
+        with patch("keyring.get_password", side_effect=RuntimeError("unavailable")):
+            assert verify_pin("1234") is False

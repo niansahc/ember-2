@@ -35,6 +35,10 @@ PyYAML
 rich
 typer
 
+# Time zones: Windows has no system database, and hooks/pre-push reads
+# America/New_York through zoneinfo.
+tzdata
+
 # Testing
 pytest
 bcrypt>=4.0.0

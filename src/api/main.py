@@ -1209,12 +1209,13 @@ class PinChangeRequest(BaseModel):
 @app.get("/v1/security/pin/status")
 def pin_status_endpoint():
     """Check if a PIN has been configured. No auth required.
-    Defensively wrapped — this is called on every page load and must never 500."""
+    Answers 503 when that cannot be read: the UI opens unlocked on "no PIN"."""
     try:
         from src.security.pin_service import pin_is_set
         return {"pin_set": pin_is_set()}
-    except Exception:
-        return {"pin_set": False}
+    except Exception as exc:
+        logger.warning("[PIN_STATUS] PIN status unavailable: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="PIN status unavailable")
 
 
 @app.post("/v1/security/pin/set")

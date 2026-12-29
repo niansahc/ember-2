@@ -83,4 +83,4 @@ Preferences no longer fall back to defaults on every read. The file holds the lo
 - One process-wide lock covers every read and every read-then-save. On Windows an open reader and `os.replace` can refuse each other, which failed saves and would now report a good file as unreadable.
 - There is no repair in the app: fix the file, or rename it to start again from defaults.
 
-`safe_read_json` also treats invalid UTF-8 as corruption. It used to escape as `UnicodeDecodeError`, past every caller's fallback.
+`safe_read_json` also treats invalid UTF-8 as corruption. It used to escape as `UnicodeDecodeError`, past every caller's fallback. For a missing file with no default it raises `JsonMissingError`, a `JsonIoError` subclass, so a caller can tell a new vault from a damaged file.

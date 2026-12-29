@@ -14,12 +14,11 @@ import json
 import logging
 import threading
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from src.core import preferences
-from tests.test_generation_failure_stream import _post_chat
+from tests.test_thinking_settings_endpoint import _chat_kwargs
 
 _GOOD = json.dumps({
     "lock_on_launch": True,
@@ -94,11 +93,6 @@ def test_read_raises_when_access_is_denied(denied_file):
 def test_read_returns_stored_values_from_a_good_file(prefs_file):
     """Positive control for the two tests above."""
     assert preferences.read()["lock_on_launch"] is True
-
-
-def test_read_of_a_missing_file_returns_defaults(prefs_file):
-    prefs_file.unlink()
-    assert preferences.read() == preferences.PREFERENCE_DEFAULTS
 
 
 _SAVES = [
@@ -230,17 +224,5 @@ def test_a_new_vault_still_gets_defaults(client, prefs_file):
 def test_chat_answers_with_defaults_when_the_file_is_damaged(
         client, prefs_file, content, style):
     """The control shows the stored style reaches generation when readable."""
-    from src.api import openai_adapter as oa
-
     prefs_file.write_bytes(content)
-    seen: dict = {}
-
-    def fake_generate(_packet, **kwargs):
-        seen.update(kwargs)
-        return "A grounded reply."
-
-    response = _post_chat(client, stream=False, extra_patches=(
-        patch.object(oa.llm_adapter, "generate_response", side_effect=fake_generate),
-    ))
-    assert response.status_code == 200
-    assert seen["style"] == style
+    assert _chat_kwargs(client, stream=False)["style"] == style

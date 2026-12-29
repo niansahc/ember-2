@@ -56,6 +56,10 @@ class JsonIoError(Exception):
     supply a fallback default."""
 
 
+class JsonMissingError(JsonIoError):
+    """The file does not exist (e.g. first run), as opposed to unreadable."""
+
+
 def _log_label(p: Path) -> str:
     """What a log line may say about a file: its memory type folder, else
     "other". A record's file name is its ID, which is vault content."""
@@ -68,6 +72,7 @@ def safe_read_json(path: str | os.PathLike, *, default: Any = _RAISE) -> Any:
     On success returns the parsed object. On invalid JSON, invalid UTF-8 or OSError, logs
     the failure (record type + exception type, never the path or content) and
     either raises JsonIoError (when `default` is omitted) or returns `default`.
+    A missing file is not logged and raises the JsonMissingError subclass.
     """
     p = Path(path)
     try:
@@ -77,7 +82,7 @@ def safe_read_json(path: str | os.PathLike, *, default: Any = _RAISE) -> Any:
         # A missing file is normal (e.g. first run before anything is written),
         # not corruption -- do not log. Still raise when no default was given.
         if default is _RAISE:
-            raise JsonIoError(f"missing JSON file: {p}") from exc
+            raise JsonMissingError(f"missing JSON file: {p}") from exc
         return default
     except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
         logger.warning("[JSONIO] read failed: %s (%s)", _log_label(p), type(exc).__name__)

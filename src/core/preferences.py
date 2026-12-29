@@ -18,7 +18,7 @@ import threading
 from pathlib import Path
 
 from src.core.config import get_private_vault_path
-from src.core.jsonio import JsonIoError, safe_read_json, safe_write_json
+from src.core.jsonio import JsonIoError, JsonMissingError, safe_read_json, safe_write_json
 
 logger = logging.getLogger("ember.preferences")
 
@@ -84,9 +84,9 @@ def _load(path: Path) -> dict:
     """The stored values; {} when the file does not exist (a new vault)."""
     try:
         stored = safe_read_json(path)
+    except JsonMissingError:
+        return {}
     except JsonIoError as exc:
-        if isinstance(exc.__cause__, FileNotFoundError):
-            return {}
         reason = type(exc.__cause__).__name__
     else:
         if isinstance(stored, dict):
@@ -193,13 +193,9 @@ def generation_thinking_enabled(vault_path: Path | None = None, *, strict: bool 
     return get("generation_think", False, vault_path) is True
 
 
-@_locked
 def write(key: str, value, vault_path: Path | None = None) -> None:
     """Set a single preference value. Creates the file if needed."""
-    path = _get_prefs_path(vault_path)
-    prefs = read(vault_path)
-    prefs[key] = value
-    safe_write_json(path, prefs)
+    update({key: value}, vault_path)
 
 
 @_locked

@@ -50,6 +50,7 @@ from src.core.config import (
 from src.core.daily_log import append_line
 from src.core.jsonio import RecordExistsError
 from src.core.paths import resolve_inside
+from src.core.preferences import PreferencesUnavailableError
 from src.memory.service import MemoryService
 from src.memory.session import (
     list_sessions,
@@ -177,6 +178,16 @@ async def _record_exists_handler(request: Request, exc: RecordExistsError) -> JS
 
 
 app.add_exception_handler(RecordExistsError, _record_exists_handler)
+
+
+async def _preferences_unavailable_handler(
+        request: Request, exc: PreferencesUnavailableError) -> JSONResponse:
+    """The preferences file exists but cannot be read (preferences.read logs
+    why). The UI locks on this; defaults would open the app."""
+    return JSONResponse(status_code=503, content={"detail": "Preferences unavailable"})
+
+
+app.add_exception_handler(PreferencesUnavailableError, _preferences_unavailable_handler)
 app.add_middleware(SlowAPIMiddleware)
 
 
@@ -1776,7 +1787,7 @@ def _thinking_setting() -> dict:
     model = llm_adapter.model
     cloud = llm_adapter._is_cloud_model(model)
     return {
-        "enabled": preferences.generation_thinking_enabled(),
+        "enabled": preferences.generation_thinking_enabled(strict=True),
         "model": model,
         "supported": False if cloud else model_supports_thinking(model),
         "cloud": cloud,

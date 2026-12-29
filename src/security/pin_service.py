@@ -46,13 +46,19 @@ def _verify(value: str, stored_hash: str) -> bool:
         return False
 
 
-def _get_keyring(service: str) -> str | None:
-    """Read a hash from the OS credential store."""
+def _get_keyring(service: str, *, strict: bool = False) -> str | None:
+    """Read a hash from the OS credential store.
+
+    A failed read returns None, the same as nothing stored, unless `strict`
+    is set, which raises it.
+    """
     try:
         import keyring
         return keyring.get_password(service, _KEYRING_USERNAME)
     except Exception as exc:
         logger.warning("[PIN_SERVICE] Failed to read from keyring: %s", type(exc).__name__)
+        if strict:
+            raise
         return None
 
 
@@ -114,8 +120,8 @@ def get_remaining_attempts(client_ip: str) -> int:
 # ---------------------------------------------------------------------------
 
 def pin_is_set() -> bool:
-    """Check if a PIN has been configured."""
-    return _get_keyring(_PIN_SERVICE) is not None
+    """Check if a PIN has been configured. Raises if that cannot be read."""
+    return _get_keyring(_PIN_SERVICE, strict=True) is not None
 
 
 def set_pin(pin: str) -> None:

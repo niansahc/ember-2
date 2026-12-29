@@ -2374,7 +2374,7 @@ Security middleware reads the path from `request.scope["path"]`, never `request.
 
 - API binds to `&lt;your-tailscale-ip&gt;` (Tailscale interface) — not reachable from LAN or internet
 - All Tailscale traffic is WireGuard-encrypted end-to-end
-- Ember UI is served over HTTPS via Tailscale Serve (`https://chastainblanc.tail682db9.ts.net`)
+- Ember UI is served over HTTPS via Tailscale Serve (`https://your-machine-name.your-tailnet.ts.net`)
 - Tailscale ACL restricts tailnet access to `autogroup:member` (account owner devices only)
 - SearXNG binds to `127.0.0.1:8888` — local machine only
 

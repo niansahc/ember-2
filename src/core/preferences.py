@@ -202,6 +202,9 @@ def write(key: str, value, vault_path: Path | None = None) -> None:
 def update(updates: dict, vault_path: Path | None = None) -> None:
     """Update multiple preference values at once."""
     path = _get_prefs_path(vault_path)
-    prefs = read(vault_path)
+    prefs = read(path.parent)
     prefs.update(updates)
+    # Marks every value here as the user's own, so read() never takes a saved
+    # web_search_autonomous=False for the v0.15 default.
+    prefs["prefs_schema_version"] = 1
     safe_write_json(path, prefs)

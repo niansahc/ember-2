@@ -8,11 +8,14 @@ attempts are counted. The real credential store is never reached.
 
 from __future__ import annotations
 
+import logging
+import sys
 import threading
 import time
 
 import pytest
 
+import src.security
 from src.security import pin_service
 from tests.conftest import run_in_threads
 
@@ -162,6 +165,54 @@ def test_a_failed_write_keeps_the_old_pin(owner, post, name):
     assert post(name, _CALLS[name]).status_code == 503
     assert pin_service.verify_pin(PIN)
     assert _failures() == 0
+
+
+# --- errors in Ember's own code ----------------------------------------------
+
+_JUDGED_BY = {"verify": "verify_pin", "change": "change_pin", "recover": "verify_recovery_passphrase"}
+
+
+def _assert_code_error(response, caplog, *trace):
+    """500 with a fixed body; the log has the traceback but not the message."""
+    assert response.status_code == 500
+    assert response.json() == {"detail": "PIN request failed"}
+    for part in trace:
+        assert part in caplog.text
+    assert SENTINEL not in caplog.text
+    assert _failures() == 0
+
+
+@pytest.mark.parametrize("name", list(_CALLS))
+def test_a_code_error_is_500_and_not_an_attempt(owner, post, caplog, name):
+    def broken(*_args):
+        raise TypeError(SENTINEL)
+
+    with pytest.MonkeyPatch.context() as mp, caplog.at_level(logging.INFO):
+        mp.setattr(pin_service, _JUDGED_BY[name], broken)
+        response = post(name, _CALLS[name])
+    _assert_code_error(response, caplog, "TypeError", "Traceback", "in broken")
+    # Control: the same request works without the error.
+    assert post(name, _CALLS[name]).status_code == 200
+
+
+def test_a_code_error_in_set_is_500_and_writes_nothing(store, post, caplog):
+    def broken(_value):
+        raise TypeError(SENTINEL)
+
+    with pytest.MonkeyPatch.context() as mp, caplog.at_level(logging.INFO):
+        mp.setattr(pin_service, "_hash", broken)
+        response = post("set", _set_body())
+    _assert_code_error(response, caplog, "TypeError", "Traceback", "in broken")
+    assert not store.data
+    assert post("set", _set_body()).status_code == 200
+
+
+def test_a_pin_service_that_cannot_be_imported_is_500(owner, post, caplog, monkeypatch):
+    monkeypatch.delattr(src.security, "pin_service")
+    monkeypatch.setitem(sys.modules, "src.security.pin_service", None)
+    with caplog.at_level(logging.INFO):
+        response = post("verify", _CALLS["verify"])
+    _assert_code_error(response, caplog, "Error", "Traceback")
 
 
 # --- counting attempts -------------------------------------------------------

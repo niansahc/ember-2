@@ -17,6 +17,7 @@ import os
 import secrets
 import signal
 import time
+import traceback
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
 from urllib.parse import urlsplit
@@ -1231,18 +1232,23 @@ def pin_status_endpoint():
 
 @contextmanager
 def _pin_service():
-    """The PIN service with its lock held. When it or the credential store
-    fails, answer 503: the caller's PIN was not judged, so nothing counts as
-    a failed attempt."""
+    """The PIN service with its lock held. A credential store failure answers
+    503, any other error 500. Neither judged the caller's PIN, so nothing
+    counts as a failed attempt."""
     try:
         from src.security import pin_service
         with pin_service.lock:
-            yield pin_service
+            try:
+                yield pin_service
+            except pin_service.CredentialStoreError:
+                raise HTTPException(status_code=503, detail="PIN service unavailable. Try again.")
     except HTTPException:
         raise
     except Exception as exc:
-        logger.warning("[PIN] PIN service unavailable: %s", type(exc).__name__)
-        raise HTTPException(status_code=503, detail="PIN service unavailable. Try again.")
+        # Not logger.exception: the message could hold a PIN or passphrase.
+        logger.error("[PIN] %s in a PIN endpoint. Traceback:\n%s", type(exc).__name__,
+                     "".join(traceback.format_tb(exc.__traceback__)))
+        raise HTTPException(status_code=500, detail="PIN request failed")
 
 
 def _require_attempts_left(pins) -> None:

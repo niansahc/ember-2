@@ -61,7 +61,7 @@ before multi-user deployment. See TDD section 37.
 
 **All or nothing.** Both values are checked against bcrypt's 72-byte limit and hashed before either is written. The PIN is written last, so a failed setup leaves no PIN set.
 
-**Failures are not wrong PINs.** When the credential store cannot be read or written, set, verify, change and recover answer 503 and count no attempt.
+**Failures are not wrong PINs.** When the credential store cannot be read or written, set, verify, change and recover answer 503 and count no attempt. Any other error answers 500, also with no attempt counted, and is logged with its type and traceback but not its message, which could hold a PIN.
 
 **One attempt total.** Five failed attempts within 5 minutes lock PIN entry for every client until the oldest expires. The count was per address, but a program on the same PC can choose its address with an `X-Forwarded-For` header, which the server trusts from loopback. The cost is that any client that can reach Ember can cause the lockout. A correct PIN or passphrase clears the count. One lock covers each attempt from its check to its result, and every PIN write.
 

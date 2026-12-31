@@ -42,6 +42,10 @@ _MAX_ATTEMPTS = 5
 _LOCKOUT_SECONDS = 300  # 5 minutes
 
 
+class CredentialStoreError(RuntimeError):
+    """The OS credential store could not be read or written."""
+
+
 def _hash(value: str) -> str:
     """Hash a PIN or passphrase with bcrypt. Never log the input."""
     return bcrypt.hashpw(value.encode("utf-8"), bcrypt.gensalt(rounds=_BCRYPT_ROUNDS)).decode("utf-8")
@@ -63,7 +67,7 @@ def _get_keyring(service: str) -> str | None:
         return keyring.get_password(service, _KEYRING_USERNAME)
     except Exception as exc:
         logger.warning("[PIN_SERVICE] Failed to read from keyring: %s", type(exc).__name__)
-        raise
+        raise CredentialStoreError("credential store read failed") from exc
 
 
 def _set_keyring(service: str, value: str) -> None:
@@ -73,7 +77,7 @@ def _set_keyring(service: str, value: str) -> None:
         keyring.set_password(service, _KEYRING_USERNAME, value)
     except Exception as exc:
         logger.warning("[PIN_SERVICE] Failed to write to keyring: %s", type(exc).__name__)
-        raise
+        raise CredentialStoreError("credential store write failed") from exc
 
 
 def _delete_keyring(service: str) -> None:

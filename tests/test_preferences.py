@@ -51,9 +51,8 @@ class TestPreferencesStore:
     def test_handles_corrupted_file(self, tmp_path):
         prefs_path = tmp_path / "preferences.json"
         prefs_path.write_text("not json!", encoding="utf-8")
-        result = preferences.read(vault_path=tmp_path)
-        # Corrupted file falls back to defaults
-        assert result == preferences.PREFERENCE_DEFAULTS
+        with pytest.raises(preferences.PreferencesUnavailableError):
+            preferences.read(vault_path=tmp_path)
 
     def test_overwrites_existing_key(self, tmp_path):
         preferences.write("style", "casual", vault_path=tmp_path)

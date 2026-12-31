@@ -41,6 +41,20 @@ def test_corrupt_read_returns_default(tmp_path):
     assert safe_read_json(p, default=None) is None
 
 
+def test_invalid_utf8_is_treated_as_corruption(tmp_path):
+    from src.core.jsonio import safe_read_json, JsonIoError
+
+    p = tmp_path / "broken.json"
+    p.write_bytes(b'{"a": "\xff\xfe"}')
+    assert safe_read_json(p, default=None) is None
+    with pytest.raises(JsonIoError):
+        safe_read_json(p)
+
+    # Control: valid non-ASCII UTF-8 still reads.
+    p.write_bytes(b'{"a": "\xc3\xa9"}')
+    assert safe_read_json(p) == {"a": "\u00e9"}
+
+
 def test_missing_file_default_vs_raise(tmp_path):
     from src.core.jsonio import safe_read_json, JsonIoError
 

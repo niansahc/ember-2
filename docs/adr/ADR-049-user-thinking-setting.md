@@ -86,6 +86,8 @@ holds on every turn, search failure or not.
 - 422: the body is not a JSON object (FastAPI validation, as for bare mode).
 - 500 `{"detail": "Could not save the thinking setting"}`: the preferences
   write raised `JsonIoError`.
+- 503 `{"detail": "Preferences unavailable"}`, on GET and POST: the preferences
+  file exists but cannot be read (ADR-039). Nothing is written.
 - 401 without a valid key.
 
 Other notes:

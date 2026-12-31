@@ -20,7 +20,7 @@ Add `src/core/jsonio.py` with two helpers; route canonical and ingest JSON file 
 **`safe_read_json(path, *, default=_RAISE)`**
 - Returns the parsed object on success.
 - `FileNotFoundError` is treated as normal (e.g. first run): return `default` silently, or raise `JsonIoError` if no default was given. It is never logged as corruption.
-- `JSONDecodeError` / other `OSError`: log the path and exception **type** only (never file content -- vault privacy rule), then raise `JsonIoError` if `default` was omitted, else return `default`.
+- `JSONDecodeError` / `UnicodeDecodeError` / other `OSError`: log the path and exception **type** only (never file content -- vault privacy rule), then raise `JsonIoError` if `default` was omitted, else return `default`.
 - Callers choose the policy per semantics:
   - **Collection reads** (`read_memories`, `search_memories`) catch `JsonIoError` (or pass `default=None` and skip) so one bad record is skipped, not fatal.
   - **Degradable single-file reads** (preferences, config, gdrive sync index) pass `default={}` and fall back.
@@ -72,3 +72,15 @@ Each writer picks its own name from a per-process `UniqueTimestampSource`, so a 
 ## Amendment (2026-12-22, no paths or IDs in log lines)
 
 A record's file name and timestamp are its ID, which is vault content, so the log descriptions above no longer hold. Read, write and collision log lines name at most the record type (the folder under `memory/`, else "other") and the exception type, never a path, file name or timestamp. The exceptions raised to the caller still carry the path.
+
+## Amendment (2026-12-29, unreadable preferences are an error)
+
+Preferences no longer fall back to defaults on every read. The file holds the lock settings, so defaults opened the app unlocked, and the next save wrote those defaults over the user's choices.
+
+- `preferences.read()` raises `PreferencesUnavailableError` when the file exists but cannot be read, is not valid UTF-8 JSON, or is not a JSON object. `write()` and `update()` read first, so they stop with the same error and leave the file as it was. A missing file is still a new vault and returns defaults.
+- The API maps the error to 503 `{"detail": "Preferences unavailable"}` with one app-level handler. It applies to `/v1/preferences` and to the bare-mode, vault-enabled and thinking settings.
+- `preferences.get()` still falls back to defaults, because chat reads through it and one damaged file must not fail a chat turn. Until the file is repaired, chat runs with default settings, which include automatic web search and image reading.
+- One process-wide lock covers every read and every read-then-save. On Windows an open reader and `os.replace` can refuse each other, which failed saves and would now report a good file as unreadable.
+- There is no repair in the app: fix the file, or rename it to start again from defaults.
+
+`safe_read_json` also treats invalid UTF-8 as corruption. It used to escape as `UnicodeDecodeError`, past every caller's fallback. For a missing file with no default it raises `JsonMissingError`, a `JsonIoError` subclass, so a caller can tell a new vault from a damaged file.

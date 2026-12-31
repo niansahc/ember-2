@@ -12,13 +12,35 @@ Location: private_vault/preferences.json
 
 from __future__ import annotations
 
+import functools
 import logging
+import threading
 from pathlib import Path
 
 from src.core.config import get_private_vault_path
-from src.core.jsonio import JsonIoError, safe_read_json, safe_write_json
+from src.core.jsonio import JsonIoError, JsonMissingError, safe_read_json, safe_write_json
 
 logger = logging.getLogger("ember.preferences")
+
+# Held for every read and every read-then-save. On Windows an open reader and
+# os.replace can refuse each other, so an overlap would fail the save or make
+# a good file look unreadable. Re-entrant because update() calls read().
+_lock = threading.RLock()
+
+
+def _locked(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _lock:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+class PreferencesUnavailableError(Exception):
+    """The preferences file exists but cannot be read, so the user's choices
+    are unknown. Not a JsonIoError: callers that report a failed write as
+    "could not save" must not catch it."""
+
 
 # S9: tracks vault paths whose B-WEB-001 migration write has permanently
 # failed (e.g. read-only vault, full disk). After the first failure for a
@@ -58,11 +80,32 @@ def _get_prefs_path(vault_path: Path | None = None) -> Path:
     return vault / "preferences.json"
 
 
+def _load(path: Path) -> dict:
+    """The stored values; {} when the file does not exist (a new vault)."""
+    try:
+        stored = safe_read_json(path)
+    except JsonMissingError:
+        return {}
+    except JsonIoError as exc:
+        reason = type(exc.__cause__).__name__
+    else:
+        if isinstance(stored, dict):
+            return stored
+        reason = "not a JSON object"
+    logger.warning("[PREFERENCES] stored preferences unavailable: %s", reason)
+    raise PreferencesUnavailableError(reason)
+
+
+@_locked
 def read(vault_path: Path | None = None) -> dict:
     """
     Read all preferences. Returns PREFERENCE_DEFAULTS merged with stored
     values — stored values take priority. The response always includes
     every known field so callers don't need to handle missing keys.
+
+    Raises PreferencesUnavailableError when the file exists but cannot be
+    read: returning defaults would drop the lock settings, and the next
+    update would save those defaults over the user's choices.
 
     B-WEB-001 / v0.16.0 migration: v0.15.x vaults stored
     web_search_autonomous=False as the active default. v0.16.0 flipped the
@@ -81,11 +124,7 @@ def read(vault_path: Path | None = None) -> dict:
     where a deliberate user choice could be clobbered by an interleaved read.
     """
     path = _get_prefs_path(vault_path)
-    # safe_read_json returns {} silently for a missing file (first run) and
-    # logs + returns {} on a corrupt file (ADR-039).
-    stored = safe_read_json(path, default={})
-    if not isinstance(stored, dict):
-        stored = {}
+    stored = _load(path)
 
     # Atomic migration: gated on the schema-version sentinel so this fires
     # at most once per vault. The check inspects the in-memory stored dict
@@ -126,11 +165,18 @@ def read(vault_path: Path | None = None) -> dict:
 
 
 def get(key: str, default=None, vault_path: Path | None = None):
-    """Get a single preference value, with a default if not set."""
-    return read(vault_path).get(key, default)
+    """Get a single preference value, with a default if not set.
+
+    Falls back to PREFERENCE_DEFAULTS when the file cannot be read, so a
+    damaged file does not fail a chat turn (ADR-039).
+    """
+    try:
+        return read(vault_path).get(key, default)
+    except PreferencesUnavailableError:
+        return PREFERENCE_DEFAULTS.get(key, default)
 
 
-def generation_thinking_enabled(vault_path: Path | None = None) -> bool:
+def generation_thinking_enabled(vault_path: Path | None = None, *, strict: bool = False) -> bool:
     """True when the user has turned the Thinking setting on (ADR-049).
 
     Only the JSON boolean true counts as on. A missing key, null, or any
@@ -138,18 +184,21 @@ def generation_thinking_enabled(vault_path: Path | None = None) -> bool:
     can store "true" or 1) reads as off, the default. The chat handler calls
     this once per request and passes the result down, so a change applies
     from the next exchange and never to one already running.
+
+    An unreadable file reads as off, or raises PreferencesUnavailableError
+    with strict=True (the settings endpoint).
     """
+    if strict:
+        return read(vault_path).get("generation_think") is True
     return get("generation_think", False, vault_path) is True
 
 
 def write(key: str, value, vault_path: Path | None = None) -> None:
     """Set a single preference value. Creates the file if needed."""
-    path = _get_prefs_path(vault_path)
-    prefs = read(vault_path)
-    prefs[key] = value
-    safe_write_json(path, prefs)
+    update({key: value}, vault_path)
 
 
+@_locked
 def update(updates: dict, vault_path: Path | None = None) -> None:
     """Update multiple preference values at once."""
     path = _get_prefs_path(vault_path)

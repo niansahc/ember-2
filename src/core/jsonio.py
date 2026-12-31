@@ -93,7 +93,7 @@ def safe_read_json(path: str | os.PathLike, *, default: Any = _RAISE) -> Any:
         return default
 
 
-def _write_failed(p: Path, exc: OSError) -> JsonIoError:
+def _write_failed(p: Path, exc: Exception) -> JsonIoError:
     logger.warning("[JSONIO] write failed: %s (%s)", _log_label(p), type(exc).__name__)
     return JsonIoError(f"failed to write JSON: {p} ({type(exc).__name__})")
 
@@ -107,12 +107,12 @@ def _discard(p: Path) -> None:
 
 def _dump_to_fd(fd: int, written: Path, p: Path, data: Any) -> None:
     """Serialise `data` into the open file `fd` (the file at `written`), in
-    the one canonical vault JSON encoding. On OSError, remove `written` and
-    raise JsonIoError for target `p`."""
+    the one canonical vault JSON encoding. On any error, a value JSON or UTF-8
+    cannot hold included, remove `written` and raise JsonIoError for target `p`."""
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-    except OSError as exc:
+    except Exception as exc:
         _discard(written)
         raise _write_failed(p, exc) from exc
 
@@ -143,7 +143,7 @@ def safe_write_json(path: str | os.PathLike, data: Any) -> Path:
 
     Writes to a uniquely-named temp file in the target's directory, then
     os.replace() onto the target so a reader never sees a half-written file.
-    On OSError the temp file is removed and JsonIoError is raised (a failed
+    On failure the temp file is removed and JsonIoError is raised (a failed
     canonical write must not be silent). Returns the written path.
     """
     p = Path(path)

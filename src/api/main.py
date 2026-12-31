@@ -49,7 +49,7 @@ from src.core.config import (
     resolve_vault_path,
 )
 from src.core.daily_log import append_line
-from src.core.jsonio import RecordExistsError
+from src.core.jsonio import JsonIoError, RecordExistsError
 from src.core.paths import resolve_inside
 from src.core.preferences import PreferencesUnavailableError
 from src.memory.service import MemoryService
@@ -189,6 +189,17 @@ async def _preferences_unavailable_handler(
 
 
 app.add_exception_handler(PreferencesUnavailableError, _preferences_unavailable_handler)
+
+
+async def _json_io_handler(request: Request, exc: JsonIoError) -> JSONResponse:
+    """A vault file could not be read or saved. The exception text holds the
+    path, so only its type is logged."""
+    logger.error("[VAULT] file operation failed: %s", type(exc).__name__)
+    return JSONResponse(
+        status_code=500, content={"detail": "A vault file could not be read or saved"})
+
+
+app.add_exception_handler(JsonIoError, _json_io_handler)
 app.add_middleware(SlowAPIMiddleware)
 
 
@@ -1835,10 +1846,20 @@ def get_preferences_endpoint():
     return read_prefs()
 
 
+def _require_savable(body: dict) -> None:
+    """400 for a value the file or a later reply cannot hold: NaN, infinity,
+    or half of a surrogate pair."""
+    try:
+        json.dumps(body, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="A value cannot be saved")
+
+
 @app.patch("/v1/preferences")
 def update_preferences_endpoint(request: Request, body: dict):
     """Update user preferences. Accepts {key: value} pairs."""
     from src.core.preferences import update as update_prefs
+    _require_savable(body)
     update_prefs(body)
     from src.core.preferences import read as read_prefs
     return read_prefs()

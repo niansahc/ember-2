@@ -142,11 +142,13 @@ class TestRateLimiting:
         record_failed_attempt("127.0.0.1")
         assert get_remaining_attempts("127.0.0.1") == 3
 
-    def test_different_ips_independent(self):
-        for _ in range(5):
-            record_failed_attempt("192.168.1.1")
-        assert check_rate_limit("192.168.1.1") is False
-        assert check_rate_limit("192.168.1.2") is True
+    def test_different_ips_share_one_total(self):
+        """A caller on this PC can choose the address it is seen under."""
+        for i in range(4):
+            record_failed_attempt(f"192.168.1.{i}")
+        assert check_rate_limit("192.168.1.9") is True
+        record_failed_attempt("192.168.1.4")
+        assert check_rate_limit("192.168.1.9") is False
 
 
 class TestClearPin:
@@ -365,6 +367,7 @@ class TestPinStatusFailure:
             with pytest.raises(RuntimeError):
                 pin_is_set()
 
-    def test_verify_pin_refuses_when_keyring_read_fails(self):
+    def test_verify_pin_raises_when_keyring_read_fails(self):
         with patch("keyring.get_password", side_effect=RuntimeError("unavailable")):
-            assert verify_pin("1234") is False
+            with pytest.raises(RuntimeError):
+                verify_pin("1234")

@@ -145,11 +145,11 @@ def test_file_tree_with_pipe_only_is_skipped():
 # ---------------------------------------------------------------------------
 
 def test_short_url_only_is_skipped():
-    assert _should_skip_for_reflection("https://chastainblanc.tail682db9.ts.net (tailnet only)") is True
+    assert _should_skip_for_reflection("https://your-machine-name.your-tailnet.ts.net (tailnet only)") is True
 
 
 def test_url_with_proxy_config_is_skipped():
-    text = "https://chastainblanc.tail682db9.ts.net (tailnet only)\n|-- / proxy http://127.0.0.1:3000"
+    text = "https://your-machine-name.your-tailnet.ts.net (tailnet only)\n|-- / proxy http://127.0.0.1:3000"
     assert _should_skip_for_reflection(text) is True
 
 
@@ -157,7 +157,7 @@ def test_long_text_with_url_passes():
     # URL present but text is over 200 chars — substantive content that happens to mention a URL.
     text = (
         "i set up the tailnet endpoint for ember-2 today so i can access it remotely from my phone. "
-        "the url https://chastainblanc.tail682db9.ts.net proxies to the local fastapi instance on port 3000. "
+        "the url https://your-machine-name.your-tailnet.ts.net proxies to the local fastapi instance on port 3000. "
         "this means i can use open webui from anywhere on my tailnet without exposing anything publicly."
     )
     assert len(text) >= 200

@@ -112,6 +112,16 @@ def get_private_vault_path():
     return vault_path
 
 
+def vault_subdir(vault: Path, *parts: str | Path) -> Path:
+    """A folder inside the vault, created if needed, but only while the vault
+    folder itself exists. A missing vault (drive not connected, folder moved)
+    must stay missing: an empty one in its place reads as a new vault."""
+    path = vault.joinpath(*parts)
+    if vault.is_dir():
+        path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def get_bound_vault() -> str | None:
     """Return the vault bound to the current thread/task, or None when unbound."""
     return _vault_binding.get()

@@ -37,9 +37,29 @@ def _locked(fn):
 
 
 class PreferencesUnavailableError(Exception):
-    """The preferences file exists but cannot be read, so the user's choices
-    are unknown. Not a JsonIoError: callers that report a failed write as
-    "could not save" must not catch it."""
+    """The preferences file cannot be read, or the vault folder is missing, so
+    the user's choices are unknown. Not a JsonIoError: callers that report a
+    failed write as "could not save" must not catch it."""
+
+
+class WeakerLockError(Exception):
+    """The update turns a UI lock off or lengthens the idle time, and the
+    caller did not say that is allowed. Nothing was saved."""
+
+
+_LOCK_SWITCHES = ("lock_on_launch", "idle_lock_enabled")
+_DEFAULT_IDLE_MINUTES = 15  # what the UI uses when no usable time is stored
+
+
+def _weakens_lock(stored: dict, updates: dict) -> bool:
+    if any(stored.get(k) and k in updates and not updates[k] for k in _LOCK_SWITCHES):
+        return True
+    if "idle_timeout" not in updates:
+        return False
+    current = stored.get("idle_timeout")
+    if isinstance(current, bool) or not isinstance(current, (int, float)) or not current > 0:
+        current = _DEFAULT_IDLE_MINUTES
+    return updates["idle_timeout"] > current
 
 
 # S9: tracks vault paths whose B-WEB-001 migration write has permanently
@@ -81,11 +101,13 @@ def _get_prefs_path(vault_path: Path | None = None) -> Path:
 
 
 def _load(path: Path) -> dict:
-    """The stored values; {} when the file does not exist (a new vault)."""
+    """The stored values; {} when the vault has no such file (a new vault)."""
     try:
         stored = safe_read_json(path)
     except JsonMissingError:
-        return {}
+        if path.parent.is_dir():
+            return {}
+        reason = "vault folder missing"
     except JsonIoError as exc:
         reason = type(exc.__cause__).__name__
     else:
@@ -104,8 +126,9 @@ def read(vault_path: Path | None = None) -> dict:
     every known field so callers don't need to handle missing keys.
 
     Raises PreferencesUnavailableError when the file exists but cannot be
-    read: returning defaults would drop the lock settings, and the next
-    update would save those defaults over the user's choices.
+    read, or the vault folder is missing: returning defaults would drop the
+    lock settings, and the next update would save those defaults over the
+    user's choices.
 
     B-WEB-001 / v0.16.0 migration: v0.15.x vaults stored
     web_search_autonomous=False as the active default. v0.16.0 flipped the
@@ -199,9 +222,16 @@ def write(key: str, value, vault_path: Path | None = None) -> None:
 
 
 @_locked
-def update(updates: dict, vault_path: Path | None = None) -> None:
-    """Update multiple preference values at once."""
+def update(updates: dict, vault_path: Path | None = None, *,
+           allow_weaker_lock: bool = False) -> None:
+    """Update multiple preference values at once. Raises WeakerLockError, and
+    saves nothing, for a weaker UI lock unless `allow_weaker_lock`."""
     path = _get_prefs_path(vault_path)
-    prefs = read(vault_path)
+    prefs = read(path.parent)
+    if not allow_weaker_lock and _weakens_lock(prefs, updates):
+        raise WeakerLockError
     prefs.update(updates)
+    # Marks every value here as the user's own, so read() never takes a saved
+    # web_search_autonomous=False for the v0.15 default.
+    prefs["prefs_schema_version"] = 1
     safe_write_json(path, prefs)

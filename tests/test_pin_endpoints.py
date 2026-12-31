@@ -234,6 +234,42 @@ def test_the_correct_pin_is_refused_while_locked_out(owner, post):
     assert _failures() == 5
 
 
+class _Clock:
+    """Stands in for the `time` module: a PC clock that can be set, and one
+    that only runs forward."""
+
+    def __init__(self):
+        self.wall = 1_000_000.0
+        self.running = 5_000.0
+
+    def time(self):
+        return self.wall
+
+    def monotonic(self):
+        return self.running
+
+    def wait(self, seconds):
+        self.wall += seconds
+        self.running += seconds
+
+
+@pytest.mark.parametrize("moved", [
+    pytest.param(3600, id="an-hour-ahead"),
+    pytest.param(-3600, id="an-hour-back"),
+    pytest.param(0, id="not-moved-control"),
+])
+def test_setting_the_pc_clock_does_not_change_the_lockout(owner, post, monkeypatch, moved):
+    clock = _Clock()
+    monkeypatch.setattr(pin_service, "time", clock)
+    for _ in range(5):
+        post("verify", _WRONG["verify"])
+    clock.wall += moved
+    clock.wait(299)
+    assert post("verify", _CALLS["verify"]).status_code == 429
+    clock.wait(2)
+    assert post("verify", _CALLS["verify"]).json() == {"valid": True}
+
+
 def test_parallel_guesses_share_five_attempts(owner, post, monkeypatch):
     """12 guesses at once over three endpoints: 5 are judged, 7 get 429."""
     judged = []

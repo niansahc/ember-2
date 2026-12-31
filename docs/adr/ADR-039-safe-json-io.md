@@ -23,7 +23,7 @@ Add `src/core/jsonio.py` with two helpers; route canonical and ingest JSON file 
 - `JSONDecodeError` / `UnicodeDecodeError` / other `OSError`: log the path and exception **type** only (never file content -- vault privacy rule), then raise `JsonIoError` if `default` was omitted, else return `default`.
 - Callers choose the policy per semantics:
   - **Collection reads** (`read_memories`, `search_memories`) catch `JsonIoError` (or pass `default=None` and skip) so one bad record is skipped, not fatal.
-  - **Degradable single-file reads** (preferences, config, gdrive sync index) pass `default={}` and fall back.
+  - **Degradable single-file reads** (config, gdrive sync index) pass `default={}` and fall back. Preferences did too until the 2026-12-29 amendment.
   - **Import reads** (ChatGPT export) omit `default` so a corrupt export fails loudly instead of importing zero records.
 
 **`safe_write_json(path, data)`**
@@ -84,3 +84,9 @@ Preferences no longer fall back to defaults on every read. The file holds the lo
 - There is no repair in the app: fix the file, or rename it to start again from defaults.
 
 `safe_read_json` also treats invalid UTF-8 as corruption. It used to escape as `UnicodeDecodeError`, past every caller's fallback. For a missing file with no default it raises `JsonMissingError`, a `JsonIoError` subclass, so a caller can tell a new vault from a damaged file.
+
+## Amendment (2026-12-31, a missing vault and failed saves)
+
+**A missing vault is not a new vault.** When the vault folder itself is not there (a drive not connected, a folder moved), `preferences.read()` raises `PreferencesUnavailableError` and the settings endpoints answer 503. A vault folder with no `preferences.json` still returns defaults. Reads and startup make folders inside the vault through `vault_subdir()` (`src/core/config.py`), which does nothing while the vault folder is missing. They used to create an empty vault in its place, and the next load took it for a new install with every lock off. Saves still create missing folders, so saving a record while the vault is missing can still make an empty one.
+
+**Any failed save is a `JsonIoError`.** `safe_write_json` and `safe_create_json` caught only `OSError`, so a value JSON or UTF-8 cannot hold escaped as another error and left its temp file in the vault. Every failure now removes the temp file. The API answers a `JsonIoError` with 500 `{"detail": "A vault file could not be read or saved"}` from one app-level handler, which logs the type only, because the exception text holds the path. `PATCH /v1/preferences` answers 400 for NaN, infinity, or half of a surrogate pair, and saves nothing.

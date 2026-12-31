@@ -95,7 +95,7 @@ def _delete_keyring(service: str) -> None:
 
 def _recent_failures() -> int:
     """Drop failures older than the lockout window; return how many remain."""
-    now = time.time()
+    now = time.monotonic()  # not the PC clock, which can be set
     _failed_attempts[:] = [t for t in _failed_attempts if now - t < _LOCKOUT_SECONDS]
     return len(_failed_attempts)
 
@@ -112,7 +112,7 @@ def check_rate_limit(client_ip: str | None = None) -> bool:
 
 def record_failed_attempt(client_ip: str | None = None) -> int:
     """Record a failed attempt. Returns remaining attempts before lockout."""
-    _failed_attempts.append(time.time())
+    _failed_attempts.append(time.monotonic())
     return get_remaining_attempts()
 
 

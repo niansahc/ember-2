@@ -21,7 +21,7 @@ import warnings
 from dataclasses import asdict
 from pathlib import Path
 
-from src.core.config import get_private_vault_path
+from src.core.config import get_private_vault_path, vault_subdir
 from src.core.jsonio import RecordExistsError, safe_create_json, safe_read_json
 from src.core.timestamps import UniqueTimestampSource
 from src.tasks.models import VALID_TASK_STATUSES, TaskRecord
@@ -79,9 +79,7 @@ class TaskService:
     def _get_task_dir(self) -> Path:
         """Return the task memory directory, creating it if needed."""
         vault = self._vault_path or get_private_vault_path()
-        task_dir = vault / TASK_MEMORY_SUBDIR
-        task_dir.mkdir(parents=True, exist_ok=True)
-        return task_dir
+        return vault_subdir(vault, TASK_MEMORY_SUBDIR)
 
     def _record_to_dict(self, record: TaskRecord) -> dict:
         """Serialise a TaskRecord to a plain dict for JSON storage."""

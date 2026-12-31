@@ -12,6 +12,7 @@ a ValueError before a directory is created or a file is written.
 import logging
 from pathlib import Path
 
+from src.core.config import vault_subdir
 from src.core.jsonio import (
     RecordExistsError,
     safe_create_json,
@@ -68,9 +69,7 @@ class MemoryStorage:
                 f"Invalid memory type '{memory_type}'. "
                 f"Must be one of: {sorted(VALID_MEMORY_TYPES)}"
             )
-        memory_dir = vault_path / "memory" / memory_type
-        memory_dir.mkdir(parents=True, exist_ok=True)
-        return memory_dir
+        return vault_subdir(Path(vault_path), "memory", memory_type)
 
     def write_json(self, file_path: Path, data: dict):
         # Atomic write (ADR-039): a reader never sees a half-written record.

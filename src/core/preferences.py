@@ -42,6 +42,26 @@ class PreferencesUnavailableError(Exception):
     failed write as "could not save" must not catch it."""
 
 
+class WeakerLockError(Exception):
+    """The update turns a UI lock off or lengthens the idle time, and the
+    caller did not say that is allowed. Nothing was saved."""
+
+
+_LOCK_SWITCHES = ("lock_on_launch", "idle_lock_enabled")
+_DEFAULT_IDLE_MINUTES = 15  # what the UI uses when no usable time is stored
+
+
+def _weakens_lock(stored: dict, updates: dict) -> bool:
+    if any(stored.get(k) and k in updates and not updates[k] for k in _LOCK_SWITCHES):
+        return True
+    if "idle_timeout" not in updates:
+        return False
+    current = stored.get("idle_timeout")
+    if isinstance(current, bool) or not isinstance(current, (int, float)) or not current > 0:
+        current = _DEFAULT_IDLE_MINUTES
+    return updates["idle_timeout"] > current
+
+
 # S9: tracks vault paths whose B-WEB-001 migration write has permanently
 # failed (e.g. read-only vault, full disk). After the first failure for a
 # given path, subsequent reads skip the write attempt and downgrade the log
@@ -202,10 +222,14 @@ def write(key: str, value, vault_path: Path | None = None) -> None:
 
 
 @_locked
-def update(updates: dict, vault_path: Path | None = None) -> None:
-    """Update multiple preference values at once."""
+def update(updates: dict, vault_path: Path | None = None, *,
+           allow_weaker_lock: bool = False) -> None:
+    """Update multiple preference values at once. Raises WeakerLockError, and
+    saves nothing, for a weaker UI lock unless `allow_weaker_lock`."""
     path = _get_prefs_path(vault_path)
     prefs = read(path.parent)
+    if not allow_weaker_lock and _weakens_lock(prefs, updates):
+        raise WeakerLockError
     prefs.update(updates)
     # Marks every value here as the user's own, so read() never takes a saved
     # web_search_autonomous=False for the v0.15 default.

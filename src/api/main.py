@@ -1244,8 +1244,9 @@ def pin_status_endpoint():
 @contextmanager
 def _pin_service():
     """The PIN service with its lock held. A credential store failure answers
-    503, any other error 500. Neither judged the caller's PIN, so nothing
-    counts as a failed attempt."""
+    503, a vault file failure goes to its app-level handler, any other error
+    answers 500. None judged the caller's PIN, so nothing counts as a failed
+    attempt. Lock order: this one, then the preferences lock."""
     try:
         from src.security import pin_service
         with pin_service.lock:
@@ -1253,7 +1254,7 @@ def _pin_service():
                 yield pin_service
             except pin_service.CredentialStoreError:
                 raise HTTPException(status_code=503, detail="PIN service unavailable. Try again.")
-    except HTTPException:
+    except (HTTPException, PreferencesUnavailableError, JsonIoError):
         raise
     except Exception as exc:
         # Not logger.exception: the message could hold a PIN or passphrase.
@@ -1339,6 +1340,53 @@ def pin_change_endpoint(request: Request, body: PinChangeRequest):
             )
         pins.clear_failed_attempts()
     return {"status": "changed"}
+
+
+_LOCK_KEYS = {"lock_on_launch", "idle_lock_enabled", "idle_timeout"}
+_PIN_REQUIRED = {"error": "Current PIN required", "code": "pin_required"}
+
+
+def _require_valid_lock_values(body: dict) -> None:
+    for key in ("lock_on_launch", "idle_lock_enabled"):
+        if key in body and not isinstance(body[key], bool):
+            raise HTTPException(status_code=400, detail=f"{key} must be true or false")
+    minutes = body.get("idle_timeout", 1)
+    if type(minutes) is not int or not 1 <= minutes <= 1440:
+        raise HTTPException(
+            status_code=400, detail="idle_timeout must be a whole number of minutes, 1 to 1440")
+
+
+@app.post("/v1/security/lock-settings")
+@limiter.limit("5/minute")
+def lock_settings_endpoint(request: Request, body: dict):
+    """Save UI lock settings with the current PIN as proof (ADR-012). While a
+    PIN is set, this is the only way to turn a lock off or lengthen the idle
+    time. API key auth and rate-limited.
+
+    Body: {"current_pin": "...", and one or more of _LOCK_KEYS}
+    """
+    from src.core.preferences import read as read_prefs, update as update_prefs
+    pin = body.get("current_pin")
+    changes = {k: v for k, v in body.items() if k != "current_pin"}
+    if not changes or not changes.keys() <= _LOCK_KEYS:
+        raise HTTPException(status_code=400, detail="Send one or more lock settings and no other key")
+    _require_valid_lock_values(changes)
+    with _pin_service() as pins:
+        if pins.pin_is_set():
+            _require_attempts_left(pins)
+            if not isinstance(pin, str) or not pin:
+                raise HTTPException(status_code=403, detail=_PIN_REQUIRED)
+            if not pins.verify_pin(pin):
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": "Invalid current PIN",
+                        "remaining_attempts": pins.record_failed_attempt(),
+                    },
+                )
+            pins.clear_failed_attempts()
+        update_prefs(changes, allow_weaker_lock=True)
+    return read_prefs()
 
 
 # ── Service management endpoints ─────────────────────────────────────
@@ -1857,10 +1905,19 @@ def _require_savable(body: dict) -> None:
 
 @app.patch("/v1/preferences")
 def update_preferences_endpoint(request: Request, body: dict):
-    """Update user preferences. Accepts {key: value} pairs."""
-    from src.core.preferences import update as update_prefs
+    """Update user preferences. Accepts {key: value} pairs. While a PIN is
+    set, a weaker UI lock answers 403 pin_required and saves nothing: it goes
+    through POST /v1/security/lock-settings."""
+    from src.core.preferences import WeakerLockError, update as update_prefs
     _require_savable(body)
-    update_prefs(body)
+    _require_valid_lock_values(body)
+    try:
+        update_prefs(body)
+    except WeakerLockError:
+        with _pin_service() as pins:
+            if pins.pin_is_set():
+                raise HTTPException(status_code=403, detail=_PIN_REQUIRED)
+            update_prefs(body, allow_weaker_lock=True)
     from src.core.preferences import read as read_prefs
     return read_prefs()
 

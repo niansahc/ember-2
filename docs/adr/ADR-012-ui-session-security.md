@@ -73,3 +73,13 @@ before multi-user deployment. See TDD section 37.
 - `hash@ember-2-recovery`
 
 The `hash@` entries hold the previous value and appear after a PIN or passphrase has been replaced. If `ember-2-pin` is deleted and `hash@ember-2-pin` is left, the previous PIN becomes active again.
+
+## Amendment (2026-12-31, proof before a lock is weakened)
+
+**The rule.** While a PIN is set, turning off `lock_on_launch` or `idle_lock_enabled`, or raising `idle_timeout`, needs the current PIN. Turning a lock on or shortening the time does not. A stored `idle_timeout` that is missing or not a positive number counts as 15 minutes, which is what the UI uses.
+
+**Where it is enforced.** `preferences.update()` refuses a weaker lock unless its caller passes `allow_weaker_lock=True`, in the same locked step as the save. `PATCH /v1/preferences` answers 403 with code `pin_required` and saves nothing from that request. `POST /v1/security/lock-settings` takes `current_pin` and the lock settings, and shares the failed-attempt total and the 5-minute lockout with the other PIN endpoints. It is a new endpoint because PATCH stores every key it is sent: a new UI on an older backend would have saved the PIN as plain text.
+
+**The lockout does not use the PC clock.** Failed attempts are timed with a clock that cannot be set.
+
+**Limits.** This protects the lock, not the data behind the API, which the API key still reads. The PIN is shared by all vaults, but lock settings are stored in each vault.

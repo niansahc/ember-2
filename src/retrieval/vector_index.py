@@ -19,6 +19,7 @@ import os
 import threading
 from pathlib import Path
 
+from src.core.config import vault_subdir
 from src.core.jsonio import safe_read_json, safe_write_json
 from src.observability.guard_counters import count
 
@@ -54,8 +55,7 @@ class VectorIndex:
         self.max_index_size_mb = int(os.getenv("MAX_INDEX_SIZE_MB", "50"))
 
     def get_index_path(self, vault_path: Path, memory_type: str) -> Path:
-        embeddings_dir = vault_path / "embeddings"
-        embeddings_dir.mkdir(parents=True, exist_ok=True)
+        embeddings_dir = vault_subdir(Path(vault_path), "embeddings")
         return embeddings_dir / f"{memory_type}_index.json"
 
     def load_index(self, index_path: Path) -> list:

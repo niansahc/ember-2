@@ -37,9 +37,9 @@ def _locked(fn):
 
 
 class PreferencesUnavailableError(Exception):
-    """The preferences file exists but cannot be read, so the user's choices
-    are unknown. Not a JsonIoError: callers that report a failed write as
-    "could not save" must not catch it."""
+    """The preferences file cannot be read, or the vault folder is missing, so
+    the user's choices are unknown. Not a JsonIoError: callers that report a
+    failed write as "could not save" must not catch it."""
 
 
 # S9: tracks vault paths whose B-WEB-001 migration write has permanently
@@ -81,11 +81,13 @@ def _get_prefs_path(vault_path: Path | None = None) -> Path:
 
 
 def _load(path: Path) -> dict:
-    """The stored values; {} when the file does not exist (a new vault)."""
+    """The stored values; {} when the vault has no such file (a new vault)."""
     try:
         stored = safe_read_json(path)
     except JsonMissingError:
-        return {}
+        if path.parent.is_dir():
+            return {}
+        reason = "vault folder missing"
     except JsonIoError as exc:
         reason = type(exc.__cause__).__name__
     else:
@@ -104,8 +106,9 @@ def read(vault_path: Path | None = None) -> dict:
     every known field so callers don't need to handle missing keys.
 
     Raises PreferencesUnavailableError when the file exists but cannot be
-    read: returning defaults would drop the lock settings, and the next
-    update would save those defaults over the user's choices.
+    read, or the vault folder is missing: returning defaults would drop the
+    lock settings, and the next update would save those defaults over the
+    user's choices.
 
     B-WEB-001 / v0.16.0 migration: v0.15.x vaults stored
     web_search_autonomous=False as the active default. v0.16.0 flipped the

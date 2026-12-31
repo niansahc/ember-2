@@ -158,6 +158,7 @@ class NatureLoader:
         try:
             from src.core.config import get_private_vault_path
             vault = get_private_vault_path()
-            return vault / "system" / "nature_version.txt"
+            # Its caller creates the folder, which must not create the vault.
+            return vault / "system" / "nature_version.txt" if vault.is_dir() else None
         except Exception:
             return None

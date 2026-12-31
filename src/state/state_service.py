@@ -27,6 +27,7 @@ from pathlib import Path
 from src.core.config import (
     VaultWriteBlocked,
     get_private_vault_path,
+    vault_subdir,
     vault_writes_blocked,
 )
 from src.core.jsonio import RecordExistsError, safe_create_json
@@ -100,9 +101,7 @@ class StateService:
     def _get_state_dir(self) -> Path:
         """Return the state memory directory, creating it if needed."""
         vault = self._vault_path or get_private_vault_path()
-        state_dir = vault / STATE_MEMORY_SUBDIR
-        state_dir.mkdir(parents=True, exist_ok=True)
-        return state_dir
+        return vault_subdir(vault, STATE_MEMORY_SUBDIR)
 
     def _record_to_dict(self, record: StateRecord) -> dict:
         """Serialise a StateRecord to a plain dict for JSON storage."""
